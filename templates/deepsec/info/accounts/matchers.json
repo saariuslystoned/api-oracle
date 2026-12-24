@@ -1,0 +1,47 @@
+[
+  {
+    "version": 1,
+    "slug": "accounts-session-and-origin-boundary",
+    "description": "ExampleShop Accounts shopper session, OTP verification, and same-origin write admission boundary across plugin, sign-in, and account handlers.",
+    "noiseTier": "precise",
+    "filePatterns": [
+      "src/plugin.ts",
+      "src/sign-in.ts",
+      "src/account.ts",
+      "src/shared.ts"
+    ],
+    "requires": {
+      "sentinelFiles": [
+        "emdash-plugin.jsonc"
+      ]
+    },
+    "patterns": [
+      {
+        "source": "isSameOriginWrite\\s*\\(",
+        "label": "same-origin admission check on shopper write routes"
+      },
+      {
+        "source": "timingSafeEqual\\s*\\(",
+        "label": "constant-time verifier comparison"
+      },
+      {
+        "source": "sha256Hex\\s*\\(",
+        "label": "SHA-256 hashing of code, session, or form verifiers"
+      }
+    ],
+    "excludeFilePatterns": [
+      "tests/**",
+      "**/*.test.ts",
+      "**/*.test.mjs",
+      "dist/**"
+    ],
+    "examples": [
+      "const allowed = write ? isSameOriginWrite(route.request, bound.host.site) : canonicalOrigin(route.request.url) === bound.host.site;",
+      "if (!timingSafeEqual(input.formToken, expected)) refuse(\"STALE_FORM\");",
+      "const verifier = await sha256Hex(`${sessionId}:${emailKey}:${secret}`);"
+    ],
+    "closesSurfaceIds": [
+      "accounts-session-origin-boundary"
+    ]
+  }
+]

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "priority": [
+    "src/doors.js",
+    "src/index.js",
+    "src/store.js",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
+  "ignore": [
+    "tests/**",
+    "docs/**",
+    "**/package-lock.json"
+  ]
+}

@@ -1,0 +1,49 @@
+[
+  {
+    "version": 1,
+    "slug": "ship-postage-sandbox-and-print-link",
+    "description": "ExampleShop Ship Pitney Bowes sandbox/production origin gating, unknown-purchase lookup gate, and HMAC-signed print-link/session verification.",
+    "noiseTier": "precise",
+    "filePatterns": [
+      "service/src/pitney.ts",
+      "service/src/store.ts",
+      "service/src/session.ts",
+      "service/src/owner.ts"
+    ],
+    "requires": {
+      "sentinelFiles": [
+        "emdash-plugin.jsonc",
+        "service/wrangler.jsonc"
+      ]
+    },
+    "patterns": [
+      {
+        "source": "\\bPB_(?:PRODUCTION|SANDBOX)_ORIGIN\\b",
+        "label": "Pitney Bowes API origin constant or dispatch"
+      },
+      {
+        "source": "\\b(?:CHECK_PITNEY_BOWES|findPurchase)\\b",
+        "label": "Pitney Bowes unknown-outcome lookup gate"
+      },
+      {
+        "source": "\\bopenPrintLink\\s*\\(|\\bSHIP_SESSION_SECRET\\b",
+        "label": "HMAC-signed print link or session secret handling"
+      }
+    ],
+    "excludeFilePatterns": [
+      "service/spec/**",
+      "tests/**",
+      "**/*.test.ts",
+      "**/*.spec.ts",
+      "dist/**"
+    ],
+    "examples": [
+      "export const PB_PRODUCTION_ORIGIN = \"https://shipping-api.pitneybowes.com\";",
+      "askBuyAgain: outcome.code === \"CHECK_PITNEY_BOWES\"",
+      "const link = await openPrintLink(env, token);"
+    ],
+    "closesSurfaceIds": [
+      "ship-postage-and-print-links"
+    ]
+  }
+]

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "priority": [
+    "src/plugin.ts",
+    "src/registry/**",
+    "src/features/checkout/**",
+    "src/features/orders/**",
+    "src/features/coupons/**",
+    "src/features/store-connect/**",
+    "bin/*.mjs",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    "AGENTS.md"
+  ],
+  "ignore": [
+    "tests/**",
+    "test/**",
+    "proof/**",
+    "docs/proof/**",
+    ".grilltrack/**",
+    ".changeset/**",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml"
+  ]
+}

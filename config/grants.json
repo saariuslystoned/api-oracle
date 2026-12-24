@@ -1,0 +1,87 @@
+{
+  "_note": "Synthetic example grant definitions for offline verification and schema validation. Supply real grant amounts, renewal days, and expiry dates in your private ORACLE_CONFIG_DIR or ~/.config/api-oracle/grants.json overlay. reserveUsd null is intentionally unset, not an approved zero. See docs/credit-pacing.md.",
+  "accounts": [
+    { "id": "openai-dev", "provider": "openai", "grantIds": ["openai-a", "openai-b"], "reserveUsd": null, "maxAgeHours": 24 },
+    { "id": "anthropic-dev", "provider": "anthropic", "grantIds": ["anthropic-monthly"], "reserveUsd": null, "maxAgeHours": 24 },
+    { "id": "google-dev", "provider": "gemini", "grantIds": ["gemini-ultra", "gemini-ultra-b", "gemini-ultra-c", "gemini-trial-b", "gemini-trial-c"], "reserveUsd": null, "maxAgeHours": 24 }
+  ],
+  "grants": [
+    {
+      "id": "openai-a",
+      "provider": "openai",
+      "label": "Example OpenAI monthly grant A",
+      "amountUsd": 500,
+      "renewDay": 29,
+      "expires": null,
+      "stacks": false
+    },
+    {
+      "id": "openai-b",
+      "provider": "openai",
+      "label": "Example OpenAI monthly grant B",
+      "amountUsd": 500,
+      "renewDay": 29,
+      "expires": null,
+      "stacks": false
+    },
+    {
+      "id": "anthropic-monthly",
+      "provider": "anthropic",
+      "label": "Example Anthropic monthly grant",
+      "amountUsd": 200,
+      "renewDay": 3,
+      "expires": null,
+      "stacks": false
+    },
+    {
+      "id": "gemini-ultra",
+      "provider": "gemini",
+      "label": "Example Google AI developer credits (slot A)",
+      "amountUsd": 100,
+      "renewDay": 1,
+      "expires": null,
+      "stacks": true,
+      "keyField": "GEMINI_API_KEY"
+    },
+    {
+      "id": "gemini-ultra-b",
+      "provider": "gemini",
+      "label": "Example Google AI developer credits (slot B)",
+      "amountUsd": 100,
+      "renewDay": 1,
+      "expires": null,
+      "stacks": true,
+      "keyField": "GEMINI_API_KEY_B"
+    },
+    {
+      "id": "gemini-ultra-c",
+      "provider": "gemini",
+      "label": "Example Google AI developer credits (slot C)",
+      "amountUsd": 100,
+      "renewDay": 1,
+      "expires": null,
+      "stacks": true,
+      "keyField": "GEMINI_API_KEY_C"
+    },
+    {
+      "id": "gemini-trial-b",
+      "provider": "gemini",
+      "label": "Example expiring Google Cloud trial tranche (slot B)",
+      "amountUsd": 300,
+      "renewDay": null,
+      "expires": "2099-03-15",
+      "stacks": false,
+      "keyField": "GEMINI_API_KEY_B"
+    },
+    {
+      "id": "gemini-trial-c",
+      "provider": "gemini",
+      "label": "Example expiring Google Cloud trial tranche (slot C)",
+      "amountUsd": 300,
+      "renewDay": null,
+      "expires": "2099-03-15",
+      "stacks": false,
+      "keyField": "GEMINI_API_KEY_C"
+    }
+  ]
+}

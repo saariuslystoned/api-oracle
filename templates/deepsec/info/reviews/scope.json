@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "priority": [
+    "src/plugin.ts",
+    "src/write.ts",
+    "src/inbox.ts",
+    "src/requests.ts",
+    "src/reviews.ts",
+    "src/public.ts",
+    "src/admin.ts",
+    "src/rating.ts",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    ".github/scripts/*.mjs"
+  ],
+  "ignore": [
+    "tests/**",
+    "docs/**",
+    "assets/**",
+    ".grilltrack/**",
+    "**/package-lock.json"
+  ]
+}

@@ -1,0 +1,340 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/saariuslystoned/api-oracle/blob/main/config/oracle.schema.json",
+  "title": "api-oracle configuration schema",
+  "description": "Schema for api-oracle tracked synthetic defaults (config/) and operator overlays (ORACLE_CONFIG_DIR or ~/.config/api-oracle/). Missing or malformed configuration fails closed on paid provider calls, remote execution, and GitHub writes.",
+  "type": "object",
+  "required": ["providers", "lanes", "grants"],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["synthetic", "operator"],
+      "description": "Tracked defaults use 'synthetic' (inert fail-closed placeholders). Operator overlays set 'operator' (or default to 'operator' when loaded from ORACLE_CONFIG_DIR or ~/.config/api-oracle/)."
+    },
+    "providers": {
+      "type": "object",
+      "description": "Provider definitions (models, key fields, pricing, caps) plus top-level policy and module configuration sections.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["synthetic", "operator"]
+        },
+        "openai": { "$ref": "#/$defs/providerConfig" },
+        "anthropic": { "$ref": "#/$defs/providerConfig" },
+        "gemini": { "$ref": "#/$defs/providerConfig" },
+        "policy": { "$ref": "#/$defs/policyConfig" },
+        "watch": { "$ref": "#/$defs/watchConfig" },
+        "keys": { "$ref": "#/$defs/keysConfig" },
+        "comments": { "$ref": "#/$defs/commentsConfig" },
+        "lessons": { "$ref": "#/$defs/lessonsConfig" },
+        "proposals": { "$ref": "#/$defs/proposalsConfig" },
+        "threads": { "$ref": "#/$defs/threadsConfig" },
+        "nightResearch": { "$ref": "#/$defs/nightResearchConfig" },
+        "deepsec": { "$ref": "#/$defs/deepsecConfig" },
+        "roundtable": { "$ref": "#/$defs/roundtableConfig" },
+        "distill": { "$ref": "#/$defs/distillConfig" },
+        "burnUseful": { "$ref": "#/$defs/burnUsefulConfig" },
+        "fleet": { "$ref": "#/$defs/fleetConfig" },
+        "guards": { "$ref": "#/$defs/guardsConfig" },
+        "grantPilot": { "$ref": "#/$defs/grantPilotConfig" },
+        "setup": { "$ref": "#/$defs/setupConfig" },
+        "archivedExcludedRepos": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repoSlug" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "lanes": {
+      "type": "object",
+      "description": "Lane routing table mapping each lane name to primary/fallback providers and input shape.",
+      "minProperties": 1,
+      "patternProperties": {
+        "^_": {}
+      },
+      "additionalProperties": { "$ref": "#/$defs/laneConfig" }
+    },
+    "grants": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/grantConfig" }
+    },
+    "accounts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/creditAccountConfig" }
+    }
+  },
+  "$defs": {
+    "repoSlug": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+    },
+    "keyFieldName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]+$"
+    },
+    "opReference": {
+      "type": "string",
+      "pattern": "^op://[A-Za-z0-9 ._-]+/[A-Za-z0-9 ._-]+/[A-Za-z0-9 ._-]+(?:/[A-Za-z0-9 ._-]+)?$"
+    },
+    "providerConfig": {
+      "type": "object",
+      "required": ["keyField"],
+      "properties": {
+        "keyField": { "$ref": "#/$defs/keyFieldName" },
+        "backupKeyFields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyFieldName" }
+        },
+        "model": { "type": "string", "minLength": 1 },
+        "fallbackModel": { "type": ["string", "null"] },
+        "monthlyCapUsd": { "type": "number", "exclusiveMinimum": 0 },
+        "apiBaseUrl": { "type": "string", "minLength": 1 },
+        "prices": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "laneConfig": {
+      "type": "object",
+      "required": ["primary", "fallback"],
+      "properties": {
+        "primary": { "type": "string", "minLength": 1 },
+        "fallback": { "type": ["string", "null"] },
+        "fallbacks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "trigger": { "type": "string" },
+        "input": { "type": "string" },
+        "cache": { "type": "boolean" },
+        "grounded": { "type": "boolean" },
+        "queue": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "grantConfig": {
+      "type": "object",
+      "required": ["id", "provider"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "label": { "type": "string" },
+        "amountUsd": { "type": "number", "minimum": 0 },
+        "renewDay": { "type": ["integer", "null"], "minimum": 1, "maximum": 31 },
+        "expires": { "type": ["string", "null"] },
+        "stacks": { "type": "boolean" },
+        "keyField": { "$ref": "#/$defs/keyFieldName" }
+      },
+      "additionalProperties": true
+    },
+    "creditAccountConfig": {
+      "type": "object",
+      "required": ["id", "provider", "grantIds"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "grantIds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "reserveUsd": { "type": ["number", "null"], "minimum": 0 },
+        "maxAgeHours": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "policyConfig": {
+      "type": "object",
+      "properties": {
+        "urgentWindowDays": { "type": "number", "minimum": 0 },
+        "urgentDailyCapUsd": { "type": "number", "exclusiveMinimum": 0 },
+        "urgentWindowUncapped": { "type": "boolean" },
+        "burnUsefulMinRemainingUsd": { "type": "number", "minimum": 0 },
+        "burnUsefulMaxTickets": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "burnUsefulIntervalMinutes": { "type": "number", "exclusiveMinimum": 0 },
+        "pacingBehindRatio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "diffAuditMinLines": { "type": "integer", "minimum": 0 },
+        "demotionStartsAfterMonths": { "type": "integer", "minimum": 0 },
+        "demotionUsefulFloor": { "type": "number", "minimum": 0, "maximum": 1 },
+        "demotionSampleSize": { "type": "integer", "minimum": 1 },
+        "maxFindings": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": true
+    },
+    "watchConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "liveJourneysRepo": { "type": ["string", "null"] },
+        "prRepos": { "type": "array", "items": { "$ref": "#/$defs/repoSlug" } },
+        "railRepos": { "type": "array", "items": { "$ref": "#/$defs/repoSlug" } },
+        "intervalMinutes": { "type": "number", "exclusiveMinimum": 0 },
+        "trustedAuthors": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "admitLabel": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": true
+    },
+    "keysConfig": {
+      "type": "object",
+      "properties": {
+        "vault": { "type": "string", "minLength": 1 },
+        "item": { "type": "string", "minLength": 1 },
+        "serviceAccountOnly": { "type": "boolean" },
+        "serviceAccountTokenFile": { "type": ["string", "null"] },
+        "references": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/opReference" }
+        }
+      },
+      "patternProperties": {
+        "^_": {}
+      },
+      "additionalProperties": false
+    },
+    "commentsConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "lanes": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "onlyTrustedAuthors": { "type": "boolean" },
+        "dailyCap": { "type": "integer", "minimum": 1 },
+        "identity": { "type": "string" },
+        "appSlug": { "type": "string", "minLength": 1 },
+        "appIdField": { "$ref": "#/$defs/keyFieldName" },
+        "appPrivateKeyField": { "$ref": "#/$defs/keyFieldName" }
+      },
+      "additionalProperties": true
+    },
+    "lessonsConfig": {
+      "type": "object",
+      "properties": {
+        "model": { "type": "string" },
+        "maxTokens": { "type": "integer", "minimum": 1 },
+        "hour": { "type": "integer", "minimum": 0, "maximum": 23 },
+        "branch": { "type": "string", "minLength": 1 },
+        "baseBranch": { "type": "string", "minLength": 1 },
+        "ghRepo": { "$ref": "#/$defs/repoSlug" },
+        "maxDays": { "type": "integer", "minimum": 1 },
+        "maxOpen": { "type": "integer", "minimum": 1 },
+        "autoApprove": { "type": "boolean" },
+        "autoApproveMaxPerNight": { "type": "integer", "minimum": 0 },
+        "autoApproveMinConfidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "autoApproveGuardTypes": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": true
+    },
+    "proposalsConfig": {
+      "type": "object",
+      "properties": {
+        "inboxRepo": {
+          "anyOf": [
+            { "$ref": "#/$defs/repoSlug" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "threadsConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "idleMinutes": { "type": "number", "minimum": 0 },
+        "maxPerPass": { "type": "integer", "minimum": 1 },
+        "maxInputChars": { "type": "integer", "minimum": 100 },
+        "openaiModel": { "type": "string" },
+        "jevModel": { "type": "string" },
+        "jevBaseUrl": { "type": "string" },
+        "allowedEmails": { "type": "array", "items": { "type": "string" } },
+        "firebedPaths": { "type": "array", "items": { "type": "string" } },
+        "firebedExportSchemas": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": true
+    },
+    "nightResearchConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "autoSubmit": { "type": "boolean" },
+        "hour": { "type": "integer", "minimum": 0, "maximum": 23 },
+        "monthlyCeilingUsd": { "type": "number", "minimum": 0 },
+        "includeArchiveConversations": { "type": "boolean" },
+        "archiveDbPath": { "type": ["string", "null"] },
+        "privateRepoPrefixes": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": true
+    },
+    "deepsecConfig": {
+      "type": "object",
+      "properties": {
+        "agent": { "type": "string", "enum": ["claude", "codex"] },
+        "defaultOrg": { "type": "string", "minLength": 1 },
+        "repos": { "type": "array", "items": { "$ref": "#/$defs/repoSlug" } },
+        "workspaceDir": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "roundtableConfig": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "distillConfig": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "burnUsefulConfig": {
+      "type": "object",
+      "properties": {
+        "contractGroups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "repos"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "repos": { "type": "array", "items": { "$ref": "#/$defs/repoSlug" } }
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "fleetConfig": {
+      "type": "object",
+      "properties": {
+        "agyHosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "hostAliases": { "type": "object", "additionalProperties": { "type": "string" } }
+      },
+      "additionalProperties": true
+    },
+    "guardsConfig": {
+      "type": "object",
+      "properties": {
+        "clawsweeperBots": { "type": "array", "items": { "type": "string" } },
+        "defaultProofRepo": { "$ref": "#/$defs/repoSlug" },
+        "proofsDir": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "grantPilotConfig": {
+      "type": "object",
+      "properties": {
+        "notBefore": { "type": "string" },
+        "expires": { "type": "string" },
+        "tranches": { "type": "array", "items": { "type": "object" } }
+      },
+      "additionalProperties": true
+    },
+    "setupConfig": {
+      "type": "object",
+      "properties": {
+        "launchdLabel": { "type": "string", "minLength": 1 },
+        "legacyDaemonLabels": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

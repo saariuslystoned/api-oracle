@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "priority": [
+    "src/hosted/auth.ts",
+    "src/hosted/manifest.ts",
+    "src/cloudflare/worker.ts",
+    "src/checkout/**",
+    "src/registry/connection.ts",
+    "src/plugin.ts",
+    "src/authorize-net/**",
+    "src/stripe/**",
+    "bin/*.mjs",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml"
+  ],
+  "ignore": [
+    "tests/**",
+    "test/**",
+    "proof/**",
+    "docs/**",
+    ".grilltrack/**",
+    "**/package-lock.json"
+  ]
+}

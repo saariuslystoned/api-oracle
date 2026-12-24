@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "priority": [
+    "src/plugin.ts",
+    "src/inbox.ts",
+    "src/emails.ts",
+    "src/render.ts",
+    "src/logo.ts",
+    "src/admin.ts",
+    "src/news.ts",
+    "src/settings.ts",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    ".github/scripts/*.mjs"
+  ],
+  "ignore": [
+    "tests/**",
+    "docs/**",
+    "assets/**",
+    "**/package-lock.json"
+  ]
+}

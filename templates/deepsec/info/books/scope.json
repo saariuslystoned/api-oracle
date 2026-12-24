@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "priority": [
+    "src/ledger/**",
+    "scripts/verify-repo.mjs",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    "AGENTS.md",
+    "package.json"
+  ],
+  "ignore": [
+    "tests/**",
+    "docs/research/**",
+    "proof/**",
+    ".grilltrack/**",
+    "**/package-lock.json"
+  ]
+}

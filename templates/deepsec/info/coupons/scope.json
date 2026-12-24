@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "priority": [
+    "src/auth.ts",
+    "src/worker.ts",
+    "src/store.ts",
+    "src/core.ts",
+    "src/priced-lines.ts",
+    "plugins/coupons-admin/src/plugin.ts",
+    "plugins/coupons-admin/src/service.ts",
+    "bin/*.mjs",
+    "cli/*.mjs",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    "scripts/clawsweeper-comment-admission.mjs"
+  ],
+  "ignore": [
+    "tests/**",
+    "vendor/**",
+    "docs/**",
+    "proof/**",
+    ".grilltrack/**",
+    "**/package-lock.json"
+  ]
+}

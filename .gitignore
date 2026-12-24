@@ -1,0 +1,7 @@
+node_modules/
+state/
+runs/
+!state/.gitkeep
+!runs/.gitkeep
+*.log
+.DS_Store

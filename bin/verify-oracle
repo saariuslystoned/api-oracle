@@ -1,0 +1,61 @@
+#!/usr/bin/env sh
+# Tiered verifier for api-oracle. `quick` is the single CI entry point
+# (.github/workflows/tests.yml, job "bin/verify-oracle quick"): fully offline,
+# no provider key, no 1Password, no network. `live` is operator-only: it reads
+# the local key cache and spends a few cents on one tiny run per provider the
+# lane lists, so CI never runs it. Every check is a plain line under set -eu;
+# the first failing line stops the tier with its exit code.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(dirname -- "$script_dir")
+cd "$repo_root"
+mode="${1:-quick}"
+
+# Drainer mode for every line below: no 1Password prompt can ever appear,
+# and offline quick checks ignore any machine-local ~/.config/api-oracle overlay.
+export ORACLE_NO_PROMPT=1
+if [ "$mode" = "quick" ]; then
+  export ORACLE_IGNORE_USER_CONFIG=1
+fi
+
+case "$mode" in
+  quick)
+    # npm test runs exactly as AGENTS.md describes it; the hook check marks
+    # every provider unavailable in its own child environment.
+    node scripts/check-feature-map.mjs
+    node scripts/check-config.mjs
+    npm run check
+    node scripts/check-subprocess-guards.mjs
+    npm test
+    node scripts/check-hooks.mjs
+    node bin/oracle deepsec check --bundled
+    bash -n templates/oracle-hook.sh
+    bash -n bin/oracle-codex-notify
+    git diff --check
+    git diff --check "$(git hash-object -t tree /dev/null)" -- bin config scripts src templates test .github AGENTS.md CLAUDE.md CONTRIBUTING.md FEATURE_MAP.md LICENSE README.md VISION.md oss-export-allowlist.json package.json
+    ;;
+  live)
+    # Operator-only. Needs the local key cache (oracle keys sync); each ask
+    # prints its cost and status prints today's spend per provider.
+    if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ]; then
+      echo "verify-oracle: the live tier is operator-only and never runs in CI" >&2
+      exit 64
+    fi
+    bin/oracle keys status
+    # verify-loop lists Anthropic (primary) and OpenAI (fallback). --strict pins
+    # each probe to its provider: a missing key or a refusal skips the run and
+    # fails this line instead of passing through the other provider.
+    bin/oracle ask verify-loop --file config/grants.json --q "Does every grant name a provider, an amount and either an expiry or stacks: true? Answer in one line." --provider anthropic --strict --now
+    bin/oracle ask verify-loop --file config/grants.json --q "Does every grant name a provider, an amount and either an expiry or stacks: true? Answer in one line." --provider openai --strict --now
+    # Gemini is not a verify-loop provider (rule 3 keeps it on multimodal and grounded lanes); its cached key is proved by listing models, which costs nothing.
+    bin/oracle models gemini
+    bin/oracle status
+    ;;
+  *)
+    echo "Usage: bin/verify-oracle [quick|live]" >&2
+    exit 64
+    ;;
+esac
+
+printf 'verify-oracle: %s passed\n' "$mode"

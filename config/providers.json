@@ -1,0 +1,433 @@
+{
+  "$schema": "./oracle.schema.json",
+  "mode": "synthetic",
+  "_note": "Inert synthetic defaults for offline verification. Supply an operator overlay via ORACLE_CONFIG_DIR or ~/.config/api-oracle/ with mode: \"operator\" before making paid provider calls, remote execution, or GitHub writes. Prices are USD per 1M tokens used for local lane reports and the Gemini monthly cap.",
+  "openai": {
+    "keyField": "OPENAI_API_KEY",
+    "backupKeyFields": ["OPENAI_API_KEY_B"],
+    "model": "gpt-6.2-sol",
+    "reasoning": "high",
+    "serviceTier": "ultrafast",
+    "fallbackModel": "gpt-6.1-sol",
+    "urgentBurn": {
+      "model": "gpt-6.2-astra",
+      "reasoning": "high",
+      "serviceTier": "fast"
+    },
+    "serviceTierMultipliers": {
+      "fast": 2,
+      "priority": 2,
+      "ultrafast": 3
+    },
+    "prices": {
+      "gpt-6.3-astra": {
+        "input": 8,
+        "cachedInput": 0.4,
+        "output": 40,
+        "perSearch": 0.01
+      },
+      "gpt-6.2-astra": {
+        "input": 8,
+        "cachedInput": 0.4,
+        "output": 40,
+        "perSearch": 0.01
+      },
+      "gpt-6.2-sol": {
+        "input": 2,
+        "cachedInput": 0.1,
+        "output": 10,
+        "perSearch": 0.01
+      },
+      "gpt-6.1-sol": {
+        "input": 2.5,
+        "cachedInput": 0.25,
+        "output": 15,
+        "perSearch": 0.01
+      },
+      "gpt-6.1-terra": {
+        "input": 1.25,
+        "cachedInput": 0.125,
+        "output": 10,
+        "perSearch": 0.01
+      },
+      "gpt-6-luna": {
+        "input": 1.25,
+        "cachedInput": 0.125,
+        "output": 10,
+        "perSearch": 0.01
+      },
+      "gpt-5.5": {
+        "input": 1.25,
+        "cachedInput": 0.125,
+        "output": 10,
+        "perSearch": 0.01
+      },
+      "default": {
+        "input": 8,
+        "cachedInput": 0.4,
+        "output": 40,
+        "perSearch": 0.01
+      }
+    }
+  },
+  "anthropic": {
+    "keyField": "ANTHROPIC_API_KEY",
+    "model": "claude-opus-5-5",
+    "cacheModel": "claude-opus-5-5",
+    "effort": "high",
+    "fallbackModel": "claude-sonnet-5-5",
+    "urgentBurn": {
+      "model": "claude-fable-5-2",
+      "effort": "high",
+      "speed": "fast"
+    },
+    "speedMultipliers": {
+      "fast": 2
+    },
+    "prices": {
+      "claude-fable-5-2": {
+        "input": 8,
+        "cachedInput": 0.2,
+        "cacheWrite": 16,
+        "output": 40,
+        "cacheWrite5m": 10,
+        "perSearch": 0.01
+      },
+      "claude-opus-5-5": {
+        "input": 4,
+        "cachedInput": 0.2,
+        "cacheWrite": 8,
+        "output": 20,
+        "cacheWrite5m": 5,
+        "perSearch": 0.01
+      },
+      "claude-sonnet-5-5": {
+        "input": 2,
+        "cachedInput": 0.2,
+        "cacheWrite": 4,
+        "output": 10,
+        "cacheWrite5m": 2.5,
+        "perSearch": 0.01
+      },
+      "claude-haiku-5-5": {
+        "input": 0.1,
+        "cachedInput": 0.01,
+        "cacheWrite": 0.2,
+        "output": 0.5,
+        "cacheWrite5m": 0.125,
+        "perSearch": 0.01
+      },
+      "default": {
+        "input": 8,
+        "cachedInput": 0.2,
+        "cacheWrite": 16,
+        "output": 40,
+        "cacheWrite5m": 10,
+        "perSearch": 0.01
+      }
+    }
+  },
+  "gemini": {
+    "keyField": "GEMINI_API_KEY",
+    "backupKeyFields": ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"],
+    "_keySlots": "Supports multi-slot key rotation across [GEMINI_API_KEY, GEMINI_API_KEY_B, GEMINI_API_KEY_C] with dynamic expiring-first slot ordering based on grants.json. Stateful Deep Research lifecycle ops (dr_start, dr_status, dr_cancel) stay pinned to primary GEMINI_API_KEY unless an explicit keyField is passed.",
+    "model": "gemini-4-neon",
+    "thinkingLevel": "high",
+    "fallbackModel": "gemini-4-hydrogen",
+    "monthlyCapUsd": 500,
+    "prices": {
+      "gemini-4-carbon": {
+        "input": 4,
+        "cachedInput": 0.2,
+        "output": 20,
+        "perSearch": 0.014
+      },
+      "gemini-4-neon": {
+        "input": 3,
+        "cachedInput": 0.75,
+        "output": 15,
+        "perSearch": 0.014
+      },
+      "gemini-4-hydrogen": {
+        "input": 1.5,
+        "cachedInput": 0.375,
+        "output": 7.5,
+        "perSearch": 0.014
+      },
+      "deep-research-preview-04-2026": {
+        "input": 2,
+        "cachedInput": 0.5,
+        "output": 12,
+        "perSearch": 0.014
+      },
+      "deep-research-max-preview-04-2026": {
+        "input": 2,
+        "cachedInput": 0.5,
+        "output": 12,
+        "perSearch": 0.014
+      },
+      "default": {
+        "input": 3,
+        "cachedInput": 0.75,
+        "output": 15,
+        "perSearch": 0.014
+      }
+    }
+  },
+  "policy": {
+    "urgentWindowDays": 7,
+    "urgentDailyCapUsd": 45,
+    "urgentWindowUncapped": true,
+    "burnUsefulMinRemainingUsd": 50,
+    "burnUsefulMaxTickets": 4,
+    "burnUsefulIntervalMinutes": 180,
+    "pacingBehindRatio": 0.5,
+    "diffAuditMinLines": 40,
+    "demotionStartsAfterMonths": 1,
+    "demotionUsefulFloor": 0.4,
+    "demotionSampleSize": 10,
+    "maxFindings": 8
+  },
+  "watch": {
+    "enabled": false,
+    "liveJourneysRepo": "example-org/live-journeys",
+    "prRepos": [
+      "example-org/commerce",
+      "example-org/payments",
+      "example-org/ship",
+      "example-org/storefront"
+    ],
+    "railRepos": [
+      "example-org/infra-rail"
+    ],
+    "intervalMinutes": 5,
+    "trustedAuthors": [
+      "example-maintainer",
+      "api-oracle[bot]"
+    ],
+    "admitLabel": "oracle:admitted"
+  },
+  "keys": {
+    "vault": "Example Ops",
+    "item": "api-oracle",
+    "_serviceAccount": "In headless service-account mode (ORACLE_SERVICE_ACCOUNT_ONLY=1, keys.serviceAccountOnly: true, or keys.serviceAccountTokenFile), 1Password reads run non-interactively strictly through a verified 0400 service-account token file (default ~/.config/api-oracle/1password-service-account-token), never accept ambient OP_SERVICE_ACCOUNT_TOKEN, and never read or write the local cache.",
+    "serviceAccountOnly": false,
+    "serviceAccountTokenFile": null,
+    "references": {
+      "ORACLE_APP_ID": "op://Example Ops/API Oracle GitHub App/ORACLE_APP_ID",
+      "ORACLE_APP_PRIVATE_KEY": "op://Example Ops/API Oracle GitHub App/api-oracle.private-key.pem",
+      "TYPESAFE_API_KEY": "op://Example Ops/Decision Service/credential"
+    }
+  },
+  "comments": {
+    "enabled": false,
+    "lanes": [],
+    "onlyTrustedAuthors": true,
+    "dailyCap": 20,
+    "identity": "github-app",
+    "appSlug": "api-oracle",
+    "appIdField": "ORACLE_APP_ID",
+    "appPrivateKeyField": "ORACLE_APP_PRIVATE_KEY"
+  },
+  "lessons": {
+    "model": "claude-sonnet-5-5",
+    "maxTokens": 24000,
+    "hour": 23,
+    "branch": "oracle/lessons",
+    "baseBranch": "main",
+    "ghRepo": "example-org/api-oracle",
+    "maxDays": 14,
+    "maxOpen": 30,
+    "autoApprove": false,
+    "autoApproveMaxPerNight": 3,
+    "autoApproveMinConfidence": 0.7,
+    "autoApproveGuardTypes": [
+      "skill-rule",
+      "ci-invariant",
+      "test",
+      "lint",
+      "process"
+    ],
+    "gitIdentity": {
+      "name": "api-oracle lessons batch",
+      "email": "api-oracle-lessons@users.noreply.github.com"
+    },
+    "attribution": [
+      "Co-Authored-By: api-oracle lessons batch <api-oracle-lessons@users.noreply.github.com>"
+    ]
+  },
+  "proposals": {
+    "inboxRepo": "example-org/api-oracle"
+  },
+  "threads": {
+    "enabled": true,
+    "idleMinutes": 30,
+    "maxPerPass": 25,
+    "maxInputChars": 6000,
+    "openaiModel": "gpt-6-luna",
+    "jevModel": "jev-1.13.0",
+    "jevBaseUrl": "https://api.typesafe.ai",
+    "allowedEmails": [
+      "agent@example.com"
+    ],
+    "firebedPaths": [],
+    "firebedExportSchemas": [
+      "oracle.firebed.thread-export.v1"
+    ],
+    "jevPrices": {
+      "jev-1.13.0": {
+        "input": 0.042,
+        "cachedInput": 0.042,
+        "output": 0
+      },
+      "kev-latest": {
+        "input": 0,
+        "cachedInput": 0,
+        "output": 0
+      },
+      "default": {
+        "input": 0.042,
+        "cachedInput": 0.042,
+        "output": 0
+      }
+    }
+  },
+  "nightResearch": {
+    "enabled": true,
+    "autoSubmit": true,
+    "hour": 23,
+    "model": "gemini-4-neon",
+    "thinkingLevel": "high",
+    "fallbackModel": "gemini-4-hydrogen",
+    "deepResearchAgent": "deep-research-preview-04-2026",
+    "maxAgent": "deep-research-max-preview-04-2026",
+    "maxTopics": 2,
+    "minSignals": 1,
+    "maxWaitMinutes": 45,
+    "dedupeDays": 7,
+    "maxInputChars": 24000,
+    "maxArchiveSessions": 15,
+    "includeArchiveConversations": false,
+    "archiveDbPath": null,
+    "privateRepoPrefixes": [
+      "example-org/"
+    ],
+    "standardReserveUsd": 4,
+    "maxReserveUsd": 8,
+    "monthlyCeilingUsd": 80,
+    "requestTimeoutMs": 60000
+  },
+  "deepsec": {
+    "agent": "claude",
+    "model": null,
+    "thinkingLevel": "high",
+    "concurrency": 2,
+    "minSeverity": "MEDIUM",
+    "diffRef": "origin/main",
+    "weeklyFullDayUtc": 0,
+    "maxCostUsd": null,
+    "maxDuration": "30m",
+    "limit": null,
+    "workspaceDir": null,
+    "defaultOrg": "example-org",
+    "repos": [
+      "example-org/accounts",
+      "example-org/books",
+      "example-org/bundles",
+      "example-org/commerce",
+      "example-org/coupons",
+      "example-org/courier",
+      "example-org/email",
+      "example-org/inventory",
+      "example-org/payments",
+      "example-org/reviews",
+      "example-org/ship"
+    ]
+  },
+  "roundtable": {
+    "profiles": {
+      "openai": { "model": "gpt-6.3-astra", "reasoning": "high", "serviceTier": "fast" },
+      "anthropic": { "model": "claude-fable-5-2", "effort": "high", "speed": "fast" },
+      "gemini": { "model": "gemini-4-carbon", "thinkingLevel": "high" }
+    },
+    "seatOverrideAllowlist": {
+      "openai": ["gpt-6.2-sol"],
+      "anthropic": ["claude-opus-5-5", "claude-sonnet-5-5"],
+      "gemini": ["gemini-4-neon"]
+    },
+    "deprecatedSeatModels": {
+      "openai": ["gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.5"],
+      "anthropic": [],
+      "gemini": []
+    },
+    "maxFiles": 12,
+    "maxFileChars": 60000,
+    "maxTotalChars": 240000,
+    "maxFindings": 12,
+    "maxTokens": 65536,
+    "convergeMaxTokens": 24576,
+    "convergeProviderMaxTokens": {
+      "openai": 16384,
+      "anthropic": 24576,
+      "gemini": 32768
+    },
+    "adjudicationMaxTokens": 16384,
+    "warnInputTokens": 40000,
+    "timeoutMs": 300000,
+    "providerTimeoutMs": {
+      "gemini": 600000
+    }
+  },
+  "distill": {
+    "profiles": {
+      "openai": { "model": "gpt-6.3-astra" },
+      "anthropic": { "model": "claude-fable-5-2" },
+      "gemini": { "model": "gemini-4-carbon" }
+    },
+    "geminiFallbackModel": "gemini-4-neon",
+    "defaultMaxUsd": 15,
+    "maxTokens": 4096,
+    "effort": "medium",
+    "timeoutMs": 120000,
+    "verifierTimeoutMs": 30000
+  },
+  "burnUseful": {
+    "contractGroups": [
+      { "id": "core", "repos": ["example-org/commerce", "example-org/payments", "example-org/ship", "example-org/storefront"] },
+      { "id": "customer", "repos": ["example-org/commerce", "example-org/accounts", "example-org/courier", "example-org/email", "example-org/reviews"] },
+      { "id": "catalog", "repos": ["example-org/commerce", "example-org/inventory", "example-org/coupons", "example-org/bundles", "example-org/books"] }
+    ]
+  },
+  "fleet": {
+    "agyHosts": ["local", "worker-1", "worker-2"],
+    "hostAliases": {
+      "local": "local",
+      "workstation": "local",
+      "agy-local": "local",
+      "worker-1": "worker-1",
+      "worker1": "worker-1",
+      "agy-worker1": "worker-1",
+      "worker-2": "worker-2",
+      "worker2": "worker-2",
+      "worker-2.local": "worker-2",
+      "agy-worker2": "worker-2"
+    }
+  },
+  "guards": {
+    "clawsweeperBots": ["review-bot[bot]"],
+    "defaultProofRepo": "example-org/workspace",
+    "proofsDir": null
+  },
+  "grantPilot": {
+    "notBefore": "2026-01-01T00:00:00Z",
+    "expires": "2099-01-31T23:59:59Z",
+    "tranches": [
+      { "grantId": "openai-a", "slot": "primary", "account": "OpenAI Account #1", "statedBalanceUsd": 300, "balanceBasis": "synthetic example" },
+      { "grantId": "openai-b", "slot": "backup", "account": "OpenAI Account #2", "statedBalanceUsd": 500, "balanceBasis": "synthetic example" }
+    ]
+  },
+  "setup": {
+    "launchdLabel": "dev.api-oracle.daemon"
+  },
+  "archivedExcludedRepos": ["example-org/archived-repo"]
+}

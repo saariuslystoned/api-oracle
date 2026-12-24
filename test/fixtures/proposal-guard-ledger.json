@@ -1,0 +1,18 @@
+{
+  "at": "2026-10-30T13:23:04.004Z",
+  "briefId": "20261030-132107-1f40",
+  "guards": [
+    {
+      "priority": "P3",
+      "category": "api-oracle-spend-accounting (inconsistent-usage-accounting, missing-spend-on-error, unpriced-advisor-usage, soft-spend-cap, incorrect-pricing-config, config-value-error, schema-change-unupdated-consumers, shared-spend-miscount, metric-miscount, incomplete-result-marked-ok, unenforced-locked-rule, config-drift-locked-value, unlocked-magic-threshold, map-key-overwrite)",
+      "recurrence": 14,
+      "repos": ["example-org/api-oracle"],
+      "layer": "2-ci",
+      "guard_type": "ci-invariant",
+      "guard": "Add ledger invariant tests: every billed request, including errors and pause_turn iterations, writes a ledger entry; advisor usage is priced; pricing ratios are asserted against a fixture; the cap is checked with a worst-case pre-reservation. Add a locked-rules test that pins rule 1-3 constants independent of config.",
+      "where": "example-org/api-oracle: test/ledger.test.mjs, test/locked-rules.test.mjs",
+      "rationale": null,
+      "id": "api-oracle-spend-accounting"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "priority": [
+    "src/cloudflare/account-auth.ts",
+    "src/cloudflare/account-overview-auth.ts",
+    "src/cloudflare/hosted-worker.ts",
+    "src/cloudflare/worker.ts",
+    "src/cloudflare/account-connections.ts",
+    "plugins/emdash-inventory/src/plugin.ts",
+    "src/features/store-connect/**",
+    "src/features/stock-adjustment/**",
+    "src/features/stock-transfer/**",
+    "bin/*.mjs",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml"
+  ],
+  "ignore": [
+    "tests/**",
+    "tools/**",
+    "proof/**",
+    "docs/**",
+    ".grilltrack/**",
+    "**/package-lock.json"
+  ]
+}

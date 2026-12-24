@@ -1,0 +1,149 @@
+{
+  "machine-health": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "trigger": "on-demand",
+    "input": "machine-health",
+    "_note": "Only oracle machine-health sample --enqueue creates this lane's sanitized numeric packet. Never scheduled by the daemon; no model on healthy samples. Existing routing, credentials and briefs apply."
+  },
+  "diff-audit": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "trigger": "hook",
+    "input": "diff",
+    "_note": "OpenAI primary (gpt-6.2-sol high/ultrafast early month, gpt-6.2-astra high/fast in urgent burn); Anthropic fallback (claude-opus-5-5 high early month, claude-fable-5-2 high/fast in urgent burn)."
+  },
+  "pr-audit": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "trigger": "on-demand",
+    "input": "pr"
+  },
+  "ci-triage": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "trigger": "watcher",
+    "input": "ci-run"
+  },
+  "synthesis": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "fallbacks": ["gemini"],
+    "trigger": "on-demand",
+    "input": "files"
+  },
+  "deep-reasoning": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "fallbacks": ["gemini"],
+    "trigger": "on-demand",
+    "input": "files"
+  },
+  "arch-checkpoint": {
+    "primary": "anthropic",
+    "fallback": "openai",
+    "trigger": "on-demand",
+    "input": "files"
+  },
+  "contract-verify": {
+    "primary": "anthropic",
+    "fallback": "openai",
+    "trigger": "on-demand",
+    "input": "contracts"
+  },
+  "verify-loop": {
+    "primary": "anthropic",
+    "fallback": "openai",
+    "trigger": "on-demand",
+    "input": "files",
+    "cache": true
+  },
+  "ux-explore": {
+    "primary": "gemini",
+    "fallback": null,
+    "trigger": "on-demand",
+    "input": "url"
+  },
+  "vendor-doc-check": {
+    "primary": "gemini",
+    "fallback": "anthropic",
+    "trigger": "on-demand",
+    "input": "claim",
+    "grounded": true,
+    "_note": "Gemini search first (gemini-4-neon high, fallback gemini-4-hydrogen); Claude web_search (claude-opus-5-5 early month, claude-fable-5-2 high/fast in urgent burn, max 3 searches) as fallback only."
+  },
+  "research-brief": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "fallbacks": ["gemini"],
+    "trigger": "on-demand",
+    "input": "research",
+    "grounded": true,
+    "_note": "Bounded web-grounded research brief (--q required, optional --file context): OpenAI primary (gpt-6.2-sol high/ultrafast early month or gpt-6.2-astra high/fast in urgent burn, built-in web_search, max_tool_calls 5, max_output_tokens 16000), Anthropic web_search first fallback, Gemini google_search final fallback / explicit --provider gemini under the $100/mo Gemini cap."
+  },
+  "review-to-guard": {
+    "primary": "anthropic",
+    "fallback": "openai",
+    "trigger": "on-demand",
+    "input": "guards",
+    "_note": "Stage 3 of review-to-guard: clusters normalized findings and proposes guards. Stages 1-2 are `oracle guards collect|extract` (batch)."
+  },
+  "lessons": {
+    "primary": "anthropic",
+    "fallback": "openai",
+    "trigger": "scheduled",
+    "input": "lessons",
+    "_note": "Nightly lessons batch: Anthropic Message Batch primary (half price, landed as a rolling draft PR) with OpenAI fallback (and urgent-burn escalation). Runs only via `oracle lessons run` or the daemon at providers.json → lessons.hour; never from the queue. Settings under providers.json → lessons."
+  },
+  "thread-tag": {
+    "primary": "openai",
+    "fallback": null,
+    "trigger": "scheduled",
+    "input": "threads",
+    "openai": {
+      "model": "gpt-6-luna"
+    },
+    "_note": "Completed-thread decision tagging: tags completed Firebed L1 sessions and idle Claude/Codex/Antigravity sessions (local transcripts and optional Stop stubs) via OpenAI POST /v1/decisions (gpt-6-luna primary), falling back in src/threads/tag.mjs to hosted TypeSafe Jev (jev-1.13.0) when OpenAI is quota-closed or unavailable. Runs via `oracle threads tag` or before nightly `oracle lessons`; never from the queue."
+  },
+  "night-research": {
+    "primary": "gemini",
+    "fallback": null,
+    "trigger": "scheduled",
+    "input": "night-research",
+    "_note": "Nightly daily-synthesis deep research (2026-11-22 amendment): synthesizes the day's scrubbed Flint threads, briefs, and commits into 1..2 high-leverage Gemini Deep Research prompts (deep-research-preview-04-2026 default, --max for deep-research-max-preview-04-2026), polls non-blockingly across daemon ticks, and writes Morning Accelerator Briefs surfaced by SessionStart hooks. Gemini-only: stays inside the $100/mo gemini-ultra pool; never from the queue."
+  },
+  "deep-research": {
+    "primary": "gemini",
+    "fallback": null,
+    "trigger": "on-demand",
+    "input": "deep-research",
+    "_note": "On-demand Gemini Deep Research (2026-11-24 amendment, superseding PR #26): public-safe web research via Interactions API (deep-research-preview-04-2026 default, --max for deep-research-max-preview-04-2026) reusing night-research ledger reservations ($4/$8), shared $80 monthly/31-day ceiling, non-blocking daemon polling, timeout cancellation, and reconciliation. Gemini-only (GEMINI_ONLY)."
+  },
+  "roundtable": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "trigger": "on-demand",
+    "input": "roundtable",
+    "queue": false,
+    "_note": "Multi-provider state-machine & invariant audit (2026-11-25 amendment; 2026-11-27b Gemini default -> gemini-4-carbon high; 2026-12-12 OpenAI default -> gpt-6.3-astra): queries gpt-6.3-astra, claude-fable-5-2, and gemini-4-carbon in parallel against fresh origin/main file snapshots and live open GitHub PRs/issues, then synthesizes consensus findings."
+  },
+  "decide": {
+    "primary": "openai",
+    "fallback": null,
+    "trigger": "on-demand",
+    "input": "decide",
+    "queue": false,
+    "openai": {
+      "model": "gpt-6-luna"
+    },
+    "_note": "On-demand structured decision broker: evaluates structured {state, questions} queries via OpenAI POST /v1/decisions (gpt-6-luna primary), falling back in src/decide.mjs to hosted TypeSafe Jev (jev-1.13.0) when OpenAI is quota-closed or unavailable. Runs only via `oracle decide`; never from `oracle ask` or the generic ticket queue."
+  },
+  "distill": {
+    "primary": "openai",
+    "fallback": "anthropic",
+    "trigger": "on-demand",
+    "input": "distill",
+    "queue": false,
+    "_note": "3-frontier rejection-sampling distillation: runs via `oracle distill` across gpt-6.3-astra, claude-fable-5-2, and gemini-4-carbon (one-shot fallback to gemini-4-neon on 404/unavailable) with a pluggable deterministic --verifier, per-run --max-usd cap, and resumable checkpointing. Keep frontier API completions separate from clean-room open-weight releases."
+  }
+}

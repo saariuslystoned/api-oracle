@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "priority": [
+    "service/src/auth.ts",
+    "service/src/isolation.ts",
+    "service/src/session.ts",
+    "service/src/worker.ts",
+    "service/src/owner.ts",
+    "service/src/pitney.ts",
+    "service/src/tracking.ts",
+    "service/src/store.ts",
+    "src/plugin.ts",
+    "src/connect.ts",
+    "src/admin.ts",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    ".github/scripts/*.mjs"
+  ],
+  "ignore": [
+    "service/spec/**",
+    "tests/**",
+    "proof/**",
+    "docs/**",
+    ".grilltrack/**",
+    ".changeset/**",
+    "**/package-lock.json",
+    "service/package-lock.json"
+  ]
+}

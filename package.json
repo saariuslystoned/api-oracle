@@ -1,0 +1,45 @@
+{
+  "name": "api-oracle",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/saariuslystoned/api-oracle.git"
+  },
+  "description": "Routes delegated background work across OpenAI, Anthropic, and Gemini API credits by lane, with a local ledger, queue, briefs, and harness hooks.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "oracle": "bin/oracle"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "VISION.md",
+    "CONTRIBUTING.md",
+    "FEATURE_MAP.md",
+    "oss-export-allowlist.json",
+    "bin/",
+    "config/",
+    "docs/canonical-data-roots.md",
+    "docs/cloud-sessions.md",
+    "docs/credit-pacing.md",
+    "docs/distill.md",
+    "docs/machine-health.md",
+    "docs/maintenance-reporting.md",
+    "docs/proposal-inbox.md",
+    "scripts/",
+    "src/",
+    "templates/"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node scripts/check-syntax.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.301"
+  }
+}

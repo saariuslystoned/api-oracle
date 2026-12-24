@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "priority": [
+    "src/**",
+    "scripts/clawsweeper-comment-admission.mjs",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    "AGENTS.md",
+    "package.json"
+  ],
+  "ignore": [
+    "tests/**",
+    "docs/**",
+    "proof/**",
+    ".grilltrack/**",
+    "**/package-lock.json"
+  ]
+}
