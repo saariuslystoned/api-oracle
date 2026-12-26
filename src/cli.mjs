@@ -106,9 +106,10 @@ const HELP = `oracle — route delegated work across OpenAI / Anthropic / Gemini
                                          dry-run (default) of the bounded expiring-grant pilot: plan, planHash, checklist.
                                          --live --approve <planHash> is a human gate; hard cap $25
   oracle roundtable converge --resume <runId> [--max-usd <higher>] [--reconcile-ambiguous] [--unlock-stale-lock] [--no-sub-fallback] [--json]
-  oracle distill --prompts <jsonl> --verifier <cmd> [--providers openai,anthropic,gemini] [--max-usd <n>] [--out <dir>] [--effort low|medium|high] [--max-tokens <n>] [--fast-tier] [--limit <n>] [--no-resume] [--dry-run] [--json]
-                                         3-frontier rejection-sampling distillation with pluggable deterministic verifier
-                                         (keep frontier outputs separate from clean-room open-weight releases)
+  oracle distill --prompts <jsonl> --verifier <cmd> [--providers openai,anthropic,gemini] [--max-usd <n>] [--concurrency <n>] [--out <dir>] [--effort low|medium|high] [--max-tokens <n>] [--fast-tier] [--no-sub-fallback] [--limit <n>] [--no-resume] [--dry-run] [--json]
+                                         3-frontier rejection-sampling distillation with pluggable deterministic verifier,
+                                         automatic same-model subscription fallback unless --no-sub-fallback, and
+                                         bounded prompt concurrency (default 6; keep outputs separate from clean-room releases)
   oracle proposals collect --guard <id>  selected existing guard -> centralized proposal; no provider call
   oracle proposals list|show <id>         durable inbox records / reviewable issue representation (offline)
   oracle proposals sync <id>              one App issue/decision pass in the configured proposal inbox repository
@@ -712,10 +713,12 @@ export async function main(argv) {
         verifier: strOpt("verifier") ?? null,
         providers,
         maxUsd: numOpt("max-usd"),
+        concurrency: numOpt("concurrency"),
         outDir: strOpt("out") ?? null,
         effort: strOpt("effort"),
         maxTokens: numOpt("max-tokens"),
         fastTier: Boolean(o["fast-tier"]),
+        subFallback: !Boolean(o["no-sub-fallback"]),
         limit: numOpt("limit") ?? 0,
         noResume: Boolean(o["no-resume"]),
         dryRun: Boolean(o["dry-run"]),
@@ -727,7 +730,7 @@ export async function main(argv) {
       }
       const lb = r.leaderboard;
       if (r.dry_run) {
-        console.log(`distill dry-run · ${lb.prompts_total} prompt(s) · planned ${r.planned.map((p) => `${p.provider}/${p.model}`).join(", ") || "none"}${r.skipped_providers.length ? ` · skipped ${r.skipped_providers.map((s) => `${s.provider}:${s.reason}`).join("; ")}` : ""}${r.verifier_executed ? ` · verified ${lb.prompts_accepted}/${lb.prompts_completed} (${lb.dpo_pairs} dpo)` : ""}`);
+        console.log(`distill dry-run · ${lb.prompts_total} prompt(s) · planned ${r.planned.map((p) => `${p.provider}/${p.model}${p.transport === "sub-fallback" ? "[sub-fallback]" : ""}`).join(", ") || "none"}${r.skipped_providers.length ? ` · skipped ${r.skipped_providers.map((s) => `${s.provider}:${s.reason}`).join("; ")}` : ""}${r.verifier_executed ? ` · verified ${lb.prompts_accepted}/${lb.prompts_completed} (${lb.dpo_pairs} dpo)` : ""}`);
         return r.ok ? 0 : 1;
       }
       console.log(`${r.ok ? "✓" : "✗"} distill ${r.run_id} $${lb.run_spent_usd.toFixed(4)} accepted=${lb.prompts_accepted}/${lb.prompts_completed} dpo=${lb.dpo_pairs}${lb.budget_stopped ? " [budget-stopped]" : ""}${r.all_providers_unavailable ? " [all-providers-unavailable]" : ""}\n  ${r.out_dir}`);

@@ -26,6 +26,7 @@ import {
   runDistill,
   runVerifier,
 } from "../src/distill/run.mjs";
+import { buildSubFallbackPrompts } from "../src/roundtable/sub-fallback.mjs";
 import { drain, ticketFrom } from "../src/cli.mjs";
 import { monthlyReport } from "../src/report.mjs";
 
@@ -119,7 +120,7 @@ test("oracle distill --dry-run --json creates zero state/, writes no ledger, rep
       parsed.planned.map((p) => ({ provider: p.provider, model: p.model })),
       [
         { provider: "openai", model: "gpt-6.3-astra" },
-        { provider: "anthropic", model: "claude-fable-5-2" },
+        { provider: "anthropic", model: "claude-opus-5-6" },
         { provider: "gemini", model: "gemini-4-carbon" },
       ],
     );
@@ -367,7 +368,7 @@ test("runDistill executes 3 providers concurrently, prices ledger accurately, pi
     assert.equal(oaiPay.model, "gpt-6.3-astra");
     assert.equal(oaiPay.reasoning, "high");
     assert.equal(oaiPay.serviceTier, undefined);
-    assert.equal(antPay.model, "claude-fable-5-2");
+    assert.equal(antPay.model, "claude-opus-5-6");
     assert.equal(antPay.effort, "high");
     assert.equal(antPay.speed, undefined);
     assert.equal(gemPay.model, "gemini-4-carbon");
@@ -375,13 +376,13 @@ test("runDistill executes 3 providers concurrently, prices ledger accurately, pi
 
     // Exact 1x pricing check on p1:
     // openai gpt-6.2-astra: 10k/1M * $8 + 1k/1M * $40 = $0.08 + $0.04 = $0.12
-    // anthropic claude-fable-5-2: 10k/1M * $8 + 1k/1M * $40 = $0.12
+    // anthropic claude-opus-5-6: 10k/1M * $4 + 1k/1M * $20 = $0.04 + $0.02 = $0.06
     // gemini gemini-4-carbon: 10k/1M * $4 + 1k/1M * $20 = $0.04 + $0.02 = $0.06
     const p1Oai = ledger.find((e) => e.promptId === "p1" && e.provider === "openai");
     const p1Ant = ledger.find((e) => e.promptId === "p1" && e.provider === "anthropic");
     const p1Gem = ledger.find((e) => e.promptId === "p1" && e.provider === "gemini");
     assert.ok(Math.abs(p1Oai.costUsd - 0.12) < 1e-7);
-    assert.ok(Math.abs(p1Ant.costUsd - 0.12) < 1e-7);
+    assert.ok(Math.abs(p1Ant.costUsd - 0.06) < 1e-7);
     assert.ok(Math.abs(p1Gem.costUsd - 0.06) < 1e-7);
 
     // SFT outputs: verify winner tie-breakers (p1 highest reward, p2 shortest text)
@@ -419,7 +420,7 @@ test("runDistill executes 3 providers concurrently, prices ledger accurately, pi
     assert.equal(lb.accept_rate_pct, 100);
     assert.equal(lb.dpo_pairs, 2);
     assert.equal(lb.budget_stopped, false);
-    assert.ok(Math.abs(lb.total_cost_usd - 0.45) < 1e-6); // p1=$0.30, p2=$0.15
+    assert.ok(Math.abs(lb.total_cost_usd - 0.36) < 1e-6); // p1=$0.24, p2=$0.12 (opus-5-6 1x)
     assert.equal(lb.domains.twin_eval.accepted, 1);
     assert.equal(lb.domains.c11_compile.accepted, 1);
     const antStats = lb.providers.find((p) => p.provider === "anthropic");
@@ -427,7 +428,7 @@ test("runDistill executes 3 providers concurrently, prices ledger accurately, pi
     assert.equal(antStats.wins, 2);
     assert.equal(antStats.verified_pass, 2);
     assert.equal(antStats.pass_rate_pct, 100);
-    assert.ok(Math.abs(antStats.cost_per_verified_trace_usd - 0.09) < 1e-6);
+    assert.ok(Math.abs(antStats.cost_per_verified_trace_usd - 0.045) < 1e-6);
     assert.equal(gemStats.verified_pass, 0);
     assert.equal(gemStats.cost_per_verified_trace_usd, null);
     assert.deepEqual(gemStats.failure_reasons, { c11_compile_fail: 1, "twin_reject:oob": 1 });
@@ -456,7 +457,7 @@ test("runDistill executes 3 providers concurrently, prices ledger accurately, pi
       },
     });
     assert.ok(Math.abs(fastLedger.find((e) => e.provider === "openai").costUsd - 0.24) < 1e-7);
-    assert.ok(Math.abs(fastLedger.find((e) => e.provider === "anthropic").costUsd - 0.24) < 1e-7);
+    assert.ok(Math.abs(fastLedger.find((e) => e.provider === "anthropic").costUsd - 0.12) < 1e-7);
     assert.ok(Math.abs(fastLedger.find((e) => e.provider === "gemini").costUsd - 0.06) < 1e-7);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -481,6 +482,7 @@ test("Gemini falls back once from gemini-4-carbon to gemini-4-neon on 404/unavai
       promptsPath: promptsFile,
       verifier: "mock",
       providers: ["gemini"],
+      concurrency: 1,
       outDir,
       cfg,
       deps: {
@@ -569,6 +571,7 @@ test("quota refusal calls closeProvider and per-prompt providerOpen skips newly 
       promptsPath: promptsFile,
       verifier: "mock",
       providers: ["openai", "anthropic"],
+      concurrency: 1,
       outDir,
       cfg,
       deps: {
@@ -630,6 +633,7 @@ test("hard --max-usd budget cap stops before dispatching the next prompt and set
       verifier: "mock",
       providers: ["openai"],
       maxUsd: 0.2,
+      concurrency: 1,
       outDir,
       cfg,
       deps: {
@@ -678,6 +682,7 @@ test("resumable checkpoint.jsonl skips completed prompt IDs without re-billing a
       verifier: "mock",
       providers: ["openai"],
       maxUsd: 0.1,
+      concurrency: 1,
       outDir,
       cfg,
       deps: {
@@ -1798,6 +1803,148 @@ test("live-then-dry against the same --out dir preserves all 4 live training art
     assert.equal(dryCkpt.length, 1);
     assert.equal(dryCkpt[0].dry_run, true);
     assert.equal(dryCkpt[0].id, "ltd-1");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildSubFallbackPrompts omits JSON-schema suffix when schema is absent and preserves it when present", () => {
+  const free = buildSubFallbackPrompts({ system: "Write clean Python.", user: "Sort a list." });
+  assert.equal(free.systemPrompt, "Write clean Python.");
+  assert.equal(free.userPrompt, "Sort a list.");
+  assert.equal(/JSON Schema/i.test(free.systemPrompt), false);
+
+  const structured = buildSubFallbackPrompts({ system: "Audit.", user: "Diff.", schema: { type: "object" } });
+  assert.match(structured.systemPrompt, /Return ONLY a single valid JSON object/);
+  assert.match(structured.systemPrompt, /\{"type":"object"\}/);
+});
+
+test("runDistill routes closed Anthropic lane through sub-fallback at $0 API cost when subFallback is enabled and skips when disabled", async () => {
+  const root = mkdtempSync(join(tmpdir(), "oracle-distill-subfb-"));
+  try {
+    const promptsFile = join(root, "prompts.jsonl");
+    writeJsonl(promptsFile, [{ id: "sf1", prompt: "Implement helper()" }]);
+    const cfg = loadConfig();
+    const closed = { anthropic: { reason: "quota", until: "2027-01-03T00:00:00Z" } };
+
+    let disabledCalls = 0;
+    const offRes = await runDistill({
+      promptsPath: promptsFile,
+      verifier: "mock",
+      providers: ["anthropic"],
+      subFallback: false,
+      outDir: join(root, "off"),
+      cfg,
+      deps: {
+        readLedger: () => [],
+        readClosures: () => closed,
+        appendLedger: () => {},
+        callSubFallback: async () => { disabledCalls += 1; return { ok: true, text: "nope" }; },
+        runVerifier: async () => ({ pass: true, reason: "ok", reward: 1 }),
+      },
+    });
+    assert.equal(offRes.ok, false);
+    assert.equal(offRes.all_providers_unavailable, true);
+    assert.equal(disabledCalls, 0);
+
+    const ledger = [];
+    const subCalls = [];
+    const onRes = await runDistill({
+      promptsPath: promptsFile,
+      verifier: "mock",
+      providers: ["anthropic"],
+      subFallback: true,
+      outDir: join(root, "on"),
+      cfg,
+      deps: {
+        readLedger: () => ledger,
+        readClosures: () => closed,
+        appendLedger: (e) => ledger.push(e),
+        callSubFallback: async (provider, model, payload) => {
+          subCalls.push({ provider, model, payload });
+          return { ok: true, text: "def helper(): return 1", subAuth: "claude.ai:max", transport: "sub-fallback:claude" };
+        },
+        runVerifier: async () => ({ pass: true, reason: "ok", reward: 1 }),
+      },
+    });
+    assert.equal(onRes.ok, true);
+    assert.equal(subCalls.length, 1);
+    assert.equal(subCalls[0].provider, "anthropic");
+    assert.equal(subCalls[0].model, "claude-opus-5-6");
+    assert.equal(ledger.length, 1);
+    assert.equal(ledger[0].costUsd, 0);
+    assert.equal(ledger[0].keySource, "sub-fallback");
+    assert.equal(ledger[0].transport, "sub-fallback:claude");
+    assert.equal(onRes.leaderboard.prompts_accepted, 1);
+    assert.equal(onRes.leaderboard.total_cost_usd, 0);
+
+    const unavailRes = await runDistill({
+      promptsPath: promptsFile,
+      verifier: "mock",
+      providers: ["anthropic"],
+      subFallback: true,
+      outDir: join(root, "unavail"),
+      cfg,
+      deps: {
+        readLedger: () => [],
+        readClosures: () => closed,
+        appendLedger: () => {},
+        callSubFallback: async () => ({ ok: false, unavailable: true, errorCode: "sub_auth_not_subscription", error: "not logged in" }),
+        runVerifier: async () => ({ pass: true, reason: "ok", reward: 1 }),
+      },
+    });
+    assert.equal(unavailRes.ok, false);
+    assert.equal(unavailRes.all_providers_unavailable, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runDistill executes prompts concurrently up to --concurrency and rejects invalid values", async () => {
+  const root = mkdtempSync(join(tmpdir(), "oracle-distill-conc-"));
+  try {
+    const promptsFile = join(root, "prompts.jsonl");
+    const items = Array.from({ length: 6 }, (_, i) => ({ id: `c${i + 1}`, prompt: `Task ${i + 1}` }));
+    writeJsonl(promptsFile, items);
+    const cfg = loadConfig();
+
+    for (const bad of [0, -1, 1.5, 99]) {
+      await assert.rejects(
+        () => runDistill({ promptsPath: promptsFile, verifier: "mock", concurrency: bad, cfg }),
+        /--concurrency/,
+      );
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const outDir = join(root, "out");
+    const res = await runDistill({
+      promptsPath: promptsFile,
+      verifier: "mock",
+      providers: ["openai"],
+      concurrency: 4,
+      outDir,
+      cfg,
+      deps: {
+        readLedger: () => [],
+        readClosures: () => ({}),
+        appendLedger: () => {},
+        resolveKey: () => ({ value: "k-oai", source: "test" }),
+        callProvider: async (_p, _pcfg, _k, payload) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 25));
+          inFlight -= 1;
+          return { ok: true, text: `done-${payload.user}`, usage: { input: 100, cachedInput: 0, output: 10 } };
+        },
+        runVerifier: async () => ({ pass: true, reason: "ok", reward: 1 }),
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.ok(maxInFlight >= 2 && maxInFlight <= 4, `expected 2 <= maxInFlight <= 4, got ${maxInFlight}`);
+    assert.equal(res.leaderboard.prompts_accepted, 6);
+    const sft = readJsonl(join(outDir, "accepted_sft.jsonl"));
+    assert.deepEqual(sft.map((r) => r.id), ["c1", "c2", "c3", "c4", "c5", "c6"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
