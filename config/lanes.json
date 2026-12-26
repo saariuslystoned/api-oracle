@@ -144,6 +144,6 @@
     "trigger": "on-demand",
     "input": "distill",
     "queue": false,
-    "_note": "3-frontier rejection-sampling distillation: runs via `oracle distill` across gpt-6.3-astra, claude-fable-5-2, and gemini-4-carbon (one-shot fallback to gemini-4-neon on 404/unavailable) with a pluggable deterministic --verifier, per-run --max-usd cap, and resumable checkpointing. Keep frontier API completions separate from clean-room open-weight releases."
+    "_note": "3-frontier rejection-sampling distillation: runs via `oracle distill` across gpt-6.3-astra, claude-opus-5-6, and gemini-4-carbon (one-shot fallback to gemini-4-neon on 404/unavailable; automatic same-model subscription fallback on closed/quota-exhausted lanes unless --no-sub-fallback) with bounded prompt concurrency (--concurrency, default 6), a pluggable deterministic --verifier, per-run --max-usd cap, and resumable checkpointing. Keep frontier completions separate from clean-room open-weight releases."
   }
 }
