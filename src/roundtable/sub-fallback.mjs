@@ -332,8 +332,11 @@ export function parseCodexOutput(stdout) {
 }
 
 export function buildSubFallbackPrompts(payload) {
-  const systemPrompt = `${payload.system}\n\nReturn ONLY a single valid JSON object conforming strictly to this JSON Schema (no markdown fences, no commentary, no extra keys):\n${JSON.stringify(payload.schema)}`;
-  return { systemPrompt, userPrompt: String(payload.user ?? "") };
+  const baseSystem = String(payload?.system ?? "");
+  const systemPrompt = payload?.schema
+    ? `${baseSystem}\n\nReturn ONLY a single valid JSON object conforming strictly to this JSON Schema (no markdown fences, no commentary, no extra keys):\n${JSON.stringify(payload.schema)}`
+    : baseSystem;
+  return { systemPrompt, userPrompt: String(payload?.user ?? "") };
 }
 
 // Resolve exact same-model subscription harness spec for a seat. Fails closed

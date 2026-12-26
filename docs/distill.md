@@ -9,12 +9,13 @@
 > open-weight releases.
 
 `oracle distill` runs multi-provider rejection-sampling distillation across
-OpenAI (`gpt-6.2-astra`), Anthropic (`claude-fable-5-2`), and Gemini
+OpenAI (`gpt-6.3-astra`), Anthropic (`claude-opus-5-6`), and Gemini
 (`gemini-4-carbon`, with explicit one-shot fallback to `gemini-4-neon` only on
 HTTP 404 or model-not-found/unavailable errors), gating every candidate through
 a pluggable deterministic `--verifier <cmd>` while reusing `api-oracle`'s
-isolated single-key workers, quota closures, Gemini monthly cap, and spend
-ledger (`lane: "distill"`).
+isolated single-key workers, quota closures, Gemini monthly cap, spend
+ledger (`lane: "distill"`), and same-model subscription fallback (`sub-fallback`,
+enabled by default on CLI runs unless `--no-sub-fallback`).
 
 `distill` never runs from `oracle ask` or the background ticket queue
 (`distillRefusal`).
@@ -27,10 +28,12 @@ oracle distill \
   --verifier "<cmd>" \
   [--providers openai,anthropic,gemini] \
   [--max-usd <n>] \
+  [--concurrency <n>] \
   [--out <dir>] \
   [--effort low|medium|high] \
   [--max-tokens <n>] \
   [--fast-tier] \
+  [--no-sub-fallback] \
   [--limit <n>] \
   [--no-resume] \
   [--dry-run] \
@@ -44,7 +47,9 @@ oracle distill \
 | `--prompts <jsonl>` | required | Input prompt suite JSONL. Each non-empty line is a JSON object with a unique non-empty `id` and non-empty `prompt` string (optional `system`, `verify_kind`, `dry_run_response`, `dry_run_rejected`, plus any verifier-specific metadata fields). |
 | `--verifier <cmd>` | required on live runs | Shell command executed via `sh -c <cmd>` to deterministically judge each completion. Optional in `--dry-run`: when omitted in `--dry-run`, plans without running the verifier; when supplied in `--dry-run`, executes against prompts containing `dry_run_response`. |
 | `--providers <list>` | `openai,anthropic,gemini` | Comma-separated subset of `openai`, `anthropic`, `gemini`. |
-| `--max-usd <n>` | `15` (`distill.defaultMaxUsd`) | Hard per-run USD budget cap (must be a finite positive number). Checked **before** dispatching each prompt (`runSpentUsd >= maxUsd` halts cleanly with `budget_stopped: true`). |
+| `--max-usd <n>` | `15` (`distill.defaultMaxUsd`) | Hard per-run USD budget cap (must be a finite positive number). Checked **before** claiming each prompt (`runSpentUsd >= maxUsd` halts new claims cleanly with `budget_stopped: true`). Use `--concurrency 1` for strict serial budget stops. |
+| `--concurrency <n>` | `6` (`distill.concurrency`) | Maximum number of prompts dispatched concurrently (`1..32`). |
+| `--no-sub-fallback` | `false` | Disable automatic same-model subscription fallback when an API lane is closed, keyless, or hits terminal quota refusal. |
 | `--out <dir>` | `runs/distill/<runId>` (live); none (`--dry-run`) | Output directory for live artifacts (`checkpoint.jsonl`, `accepted_sft.jsonl`, `dpo_pairs.jsonl`, `leaderboard.json`). In `--dry-run`, omitting `--out` writes zero files anywhere on disk; passing `--out <dir>` writes preview files strictly under `dry_run_*` names (`dry_run_checkpoint.jsonl`, `dry_run_accepted_sft.jsonl`, `dry_run_dpo_pairs.jsonl`, `dry_run_leaderboard.json`) and never overwrites live training artifacts. |
 | `--effort <level>` | `medium` (`distill.effort`) | Reasoning/thinking effort (`low`, `medium`, `high`). Maps to OpenAI `reasoning`, Anthropic `effort`, and Gemini `thinkingLevel`. |
 | `--max-tokens <n>` | `4096` (`distill.maxTokens`) | Positive integer output token ceiling per provider call. |

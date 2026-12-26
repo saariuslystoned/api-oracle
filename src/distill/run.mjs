@@ -35,8 +35,11 @@ import {
 } from "../ledger.mjs";
 import { keySlotsForProvider, nextRenewal, resolveFirstProviderKey, tryReadAdmission, tryResolveBackupKey } from "../run.mjs";
 import { newId } from "../queue.mjs";
+import { callSubFallbackChild, subFallbackSpec } from "../roundtable/sub-fallback.mjs";
 
 export const DISTILL_PROVIDERS = ["openai", "anthropic", "gemini"];
+export const DEFAULT_CONCURRENCY = 6;
+export const MAX_CONCURRENCY = 32;
 
 export function distillArtifactNames(dryRun = false) {
   const prefix = dryRun ? "dry_run_" : "";
@@ -53,7 +56,7 @@ export const DEFAULT_SYSTEM_PROMPT =
 
 const DEFAULT_MODELS = {
   openai: "gpt-6.3-astra",
-  anthropic: "claude-fable-5-2",
+  anthropic: "claude-opus-5-6",
   gemini: "gemini-4-carbon",
 };
 
@@ -887,6 +890,8 @@ export async function runDistill({
   effort = undefined,
   maxTokens = undefined,
   fastTier = false,
+  subFallback = false,
+  concurrency = undefined,
   limit = 0,
   noResume = false,
   dryRun = false,
@@ -927,6 +932,13 @@ export async function runDistill({
     throw new Error(`distill: --max-tokens must be a positive integer, got ${JSON.stringify(maxTokens)}`);
   }
 
+  const effectiveConcurrency = concurrency !== undefined && concurrency !== null
+    ? Number(concurrency)
+    : Number(dcfg.concurrency ?? DEFAULT_CONCURRENCY);
+  if (!Number.isInteger(effectiveConcurrency) || effectiveConcurrency < 1 || effectiveConcurrency > MAX_CONCURRENCY) {
+    throw new Error(`distill: --concurrency must be an integer between 1 and ${MAX_CONCURRENCY}, got ${JSON.stringify(concurrency ?? dcfg.concurrency)}`);
+  }
+
   const hasVerifier = typeof verifier === "string" && verifier.trim().length > 0;
   if (!dryRun && !hasVerifier) {
     throw new Error("distill: --verifier <cmd> is required for live runs");
@@ -949,6 +961,12 @@ export async function runDistill({
 
   const callFn = deps.callProvider
     ?? ((p, pcfg, keyVal, payload) => callWorkerChild(p, pcfg.keyField, keyVal, payload, { timeoutMs: effectiveTimeoutMs, cfg }));
+  const subFallbackFn = deps.callSubFallback
+    ?? (async (provider, model, payload, opts) => {
+      const spec = subFallbackSpec(provider, model, cfg);
+      const res = await callSubFallbackChild(spec, payload, { timeoutMs: opts?.timeoutMs ?? effectiveTimeoutMs });
+      return { ...res, transport: res?.transport ?? spec.transport };
+    });
   const verifyFn = deps.runVerifier
     ?? ((cmd, input) => runVerifier(cmd, input, { timeoutMs: effectiveVerifierTimeoutMs }));
 
@@ -971,6 +989,16 @@ export async function runDistill({
       now: initialNow,
     });
     if (!open.open) {
+      if (subFallback) {
+        planned.push({
+          provider: p,
+          model,
+          effort: effectiveEffort,
+          transport: "sub-fallback",
+          fallback_reason: open.reason,
+        });
+        continue;
+      }
       skippedProviders.push({ provider: p, model, reason: open.reason });
       continue;
     }
@@ -1112,7 +1140,7 @@ export async function runDistill({
     });
   }
 
-  log(`distill ${runId} · ${prompts.length} prompt(s) · maxUsd=$${effectiveMaxUsd} · providers=${planned.map((p) => `${p.provider}/${p.model}`).join(",") || "none"} · out=${resolvedOutDir}`);
+  log(`distill ${runId} · ${prompts.length} prompt(s) · concurrency=${effectiveConcurrency} · maxUsd=$${effectiveMaxUsd} · providers=${planned.map((p) => `${p.provider}/${p.model}${p.transport === "sub-fallback" ? "[sub]" : ""}`).join(",") || "none"} · out=${resolvedOutDir}`);
 
   let runSpentUsd = 0;
   let budgetStopped = false;
@@ -1120,18 +1148,17 @@ export async function runDistill({
   let newlyCompleted = 0;
   let skippedResumed = 0;
 
+  const pendingPrompts = [];
   for (const item of prompts) {
-    const promptId = item.id;
-    if (checkpointById.has(promptId)) {
+    if (checkpointById.has(item.id)) {
       skippedResumed += 1;
       continue;
     }
+    pendingPrompts.push(item);
+  }
 
-    if (runSpentUsd >= effectiveMaxUsd) {
-      budgetStopped = true;
-      break;
-    }
-
+  async function processPrompt(item) {
+    const promptId = item.id;
     const promptNow = getNow();
     const freshEntries = readLedgerFn();
     const freshClosures = readClosuresFn();
@@ -1141,6 +1168,99 @@ export async function runDistill({
     const candidates = await Promise.all(requested.map(async (provider) => {
       const pcfg = cfg.providers?.[provider] ?? {};
       const requestedModel = modelForProvider(cfg, provider);
+      const t0 = performance.now();
+
+      const runSubFallbackAttempt = async ({ reason, priorCostUsd = 0, priorUsage = null, closeApiReason = null, apiWasUnavailable = false }) => {
+        if (closeApiReason) {
+          const terminalAdmission = tryReadAdmission(readClosuresFn, readLedgerFn);
+          if (terminalAdmission.ok) {
+            const freshOpen2 = providerOpen(provider, { closures: terminalAdmission.closures, entries: terminalAdmission.entries, providers: cfg.providers ?? {}, now: getNow() });
+            if (freshOpen2.open) closeProviderFn(provider, closeApiReason, nextRenewalFn(cfg, provider));
+          }
+        }
+        let subRes;
+        try {
+          subRes = await subFallbackFn(provider, requestedModel, { system, user: userPrompt }, { timeoutMs: effectiveTimeoutMs });
+        } catch (e) {
+          subRes = { ok: false, unavailable: true, errorCode: "sub_fallback_error", error: String(e?.message ?? e) };
+        }
+        const latencyS = +((performance.now() - t0) / 1000).toFixed(3);
+        if (!subRes?.ok && apiWasUnavailable && subRes?.unavailable) {
+          return skippedCandidate(provider, requestedModel, subRes?.errorCode || "sub_fallback_unavailable", subRes?.error || "subscription fallback unavailable");
+        }
+        const usage = priorUsage ? addUsage(priorUsage, subRes?.usage ?? {}) : (subRes?.usage ?? {});
+        const costUsd = +(priorCostUsd).toFixed(9);
+        const classified = classifyDistillResponse(subRes, effectiveMaxTokens, false);
+        const text = typeof subRes?.text === "string" ? subRes.text : "";
+        const transport = typeof subRes?.transport === "string" && subRes.transport
+          ? subRes.transport
+          : "sub-fallback";
+
+        appendLedgerFn({
+          id: `${runId}-${promptId}-${provider}`,
+          at: promptNow.toISOString(),
+          lane: "distill",
+          runId,
+          promptId,
+          provider,
+          model: requestedModel,
+          requestedModel,
+          fallbackUsed: true,
+          fallbackFrom: requestedModel,
+          fallbackReason: reason,
+          transport,
+          usage,
+          costUsd,
+          keySource: "sub-fallback",
+          ok: classified.ok,
+          errorCode: classified.errorCode,
+          error: classified.error,
+          refusal: Boolean(closeApiReason),
+        });
+
+        let verified = false;
+        let verifyReason = classified.errorCode ?? classified.error ?? "sub_fallback_failed";
+        let reward = null;
+        let verifyMeta = {};
+        if (classified.ok) {
+          const ver = await verifyFn(verifier, {
+            id: promptId,
+            prompt: userPrompt,
+            item,
+            provider,
+            model: requestedModel,
+            text,
+          });
+          verified = Boolean(ver?.pass);
+          verifyReason = ver?.reason ?? (verified ? "pass" : "failed");
+          reward = typeof ver?.reward === "number" && Number.isFinite(ver.reward) ? ver.reward : null;
+          verifyMeta = isPlainObject(ver?.meta) ? ver.meta : {};
+        }
+
+        return {
+          provider,
+          model: requestedModel,
+          requested_model: requestedModel,
+          fallback_used: true,
+          fallback_from: requestedModel,
+          fallback_reason: reason,
+          transport,
+          api_ok: classified.ok,
+          skipped: false,
+          text,
+          latency_s: latencyS,
+          usage,
+          cost_usd: costUsd,
+          stop_reason: classified.stopReason,
+          error: classified.error,
+          error_code: classified.errorCode,
+          quota_refusal: Boolean(closeApiReason),
+          verified,
+          verify_reason: verifyReason,
+          reward,
+          verify_meta: verifyMeta,
+        };
+      };
 
       const open = providerOpen(provider, {
         closures: freshClosures,
@@ -1149,6 +1269,9 @@ export async function runDistill({
         now: promptNow,
       });
       if (!open.open) {
+        if (subFallback) {
+          return runSubFallbackAttempt({ reason: open.reason ?? "provider_closed", apiWasUnavailable: true });
+        }
         return skippedCandidate(provider, requestedModel, "provider_closed", open.reason ?? "provider closed");
       }
 
@@ -1158,10 +1281,12 @@ export async function runDistill({
         if (!key?.value) throw new Error(`empty key for ${provider}`);
       } catch (e) {
         const msg = String(e?.message ?? e).split("\n")[0];
+        if (subFallback) {
+          return runSubFallbackAttempt({ reason: `key_unavailable: ${msg}`, apiWasUnavailable: true });
+        }
         return skippedCandidate(provider, requestedModel, "key_unavailable", `key unavailable: ${msg}`);
       }
 
-      const t0 = performance.now();
       let actualModel = requestedModel;
       let activeKey = key;
       let fallbackUsed = false;
@@ -1324,6 +1449,15 @@ export async function runDistill({
         : 0;
       const costUsd = +(priorCostUsd + attemptCostUsd).toFixed(9);
       const quotaRefusal = !fallbackRefused && !res?.backupRefused && Boolean(!res?.ok && isQuotaRefusal(res?.status ?? 0, res?.error ?? ""));
+      if (quotaRefusal && subFallback) {
+        return runSubFallbackAttempt({
+          reason: `quota_refusal: ${String(res?.error ?? "quota").slice(0, 160)}`,
+          priorCostUsd: costUsd,
+          priorUsage: usage,
+          closeApiReason: "quota",
+          apiWasUnavailable: false,
+        });
+      }
       if (quotaRefusal) {
         // Fail CLOSED before writing a closure: unreadable admission settles
         // without closing.
@@ -1409,7 +1543,7 @@ export async function runDistill({
 
     if (candidates.length === 0 || candidates.every((c) => c.skipped)) {
       allProvidersUnavailable = true;
-      break;
+      return;
     }
 
     const promptCost = candidates.reduce((s, c) => s + (c.cost_usd ?? 0), 0);
@@ -1430,7 +1564,31 @@ export async function runDistill({
     runSpentUsd = +(runSpentUsd + promptCost).toFixed(9);
   }
 
-  const outputs = buildOutputsFromCheckpoint(checkpointById, {
+  let nextIdx = 0;
+  const workerCount = Math.min(effectiveConcurrency, pendingPrompts.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (budgetStopped || allProvidersUnavailable) break;
+      if (runSpentUsd >= effectiveMaxUsd) {
+        budgetStopped = true;
+        break;
+      }
+      if (nextIdx >= pendingPrompts.length) break;
+      const item = pendingPrompts[nextIdx++];
+      await processPrompt(item);
+    }
+  });
+  await Promise.all(workers);
+
+  const orderedCheckpoint = new Map();
+  for (const item of prompts) {
+    if (checkpointById.has(item.id)) orderedCheckpoint.set(item.id, checkpointById.get(item.id));
+  }
+  for (const [k, v] of checkpointById.entries()) {
+    if (!orderedCheckpoint.has(k)) orderedCheckpoint.set(k, v);
+  }
+
+  const outputs = buildOutputsFromCheckpoint(orderedCheckpoint, {
     outDir: resolvedOutDir,
     runId,
     dryRun: false,
