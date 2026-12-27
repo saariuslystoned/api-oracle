@@ -110,12 +110,17 @@ function pin({ brief, question = null, repo, base = "main", files = [], maxRound
 }
 
 const normalize = s => s.normalize("NFC").trim().replace(/\s+/gu, " ");
-const code = /~~~|`|\bpseudo[- ]?code\b|=>|:=|<-\s|\b(?:function|def|const|let|var)\s+\w+\s*[=(]|\b(?:if|while|for)\s*\(|\bif\b.+\bthen\b.+\b(?:else|end)\b|[{};]/i;
+const code = /~~~|`|\bpseudo[- ]?code\b|=>|:=|<-\s|\b(?:function|def|const|let|var)\s+\w+\s*[=(]|\b(?:if|while|for)\s*\(|\bif\b.+\bthen\b.+\b(?:else|end)\b|[{}]/i;
+// A semicolon between clauses is ordinary prose. Still reject terminal
+// semicolons, joined statements and common assignment or call syntax.
+const statement = /;(?!\s)|(?:^|;\s)(?:[\w.]+(?:\([^();]*\)|\+\+|--|\s*=[^;]*)|(?:return|throw)\s+\w+)\s*(?:;|$)/i;
+const EDITOR_TARGET = Math.floor(MAX_REGISTER * 2 / 3);
 
-export function validateRegister(value, { checkSize = true, strictPlaceholders = true, exemptPlaceholderIds = null } = {}) {
+export function validateRegister(value, { checkSize = true, strictPlaceholders = true, exemptPlaceholderIds = null, legacyEditor = false } = {}) {
   if (!matches(register, value, { strictPlaceholders: false }) || !value.decisions.length || (checkSize && bytes(value) > MAX_REGISTER)) return null;
   const decisions = value.decisions.map(({ decisionId, text }) => ({ decisionId, text: normalize(text) }));
-  if (decisions.some((d, i) => d.decisionId !== `D${i + 1}` || code.test(d.text))) return null;
+  if (decisions.some((d, i) => d.decisionId !== `D${i + 1}` ||
+    code.test(d.text) || (d.text.includes(";") && (legacyEditor || statement.test(d.text))))) return null;
   if (strictPlaceholders && decisions.some(d => !exemptPlaceholderIds?.has(d.decisionId) && isPlaceholderOrLeak(d.text))) return null;
   return !checkSize || bytes({ decisions }) <= MAX_REGISTER ? { decisions } : null;
 }
@@ -132,7 +137,7 @@ export function validateBallot(value, candidate, { strictPlaceholders = true } =
   return value;
 }
 
-export function applyPatch(value, candidate, eligible, { checkSize = true, strictPlaceholders = true } = {}) {
+export function applyPatch(value, candidate, eligible, { checkSize = true, strictPlaceholders = true, legacyEditor = false } = {}) {
   if (!matches(patch, value, { strictPlaceholders }) || !value.ops.length || (checkSize && bytes(value) > MAX_REGISTER)) return null;
   const decisions = [...candidate.decisions];
   const changed = new Set(), addressed = new Set();
@@ -159,7 +164,7 @@ export function applyPatch(value, candidate, eligible, { checkSize = true, stric
   // a frozen pre-upgrade legacy decision) are grandfathered on placeholder text;
   // every new/modified op already passed matches(patch, ..., { strictPlaceholders }).
   const exemptPlaceholderIds = new Set(candidate.decisions.map(d => d.decisionId).filter(id => !changed.has(id)));
-  return validateRegister({ decisions }, { checkSize, strictPlaceholders, exemptPlaceholderIds });
+  return validateRegister({ decisions }, { checkSize, strictPlaceholders, exemptPlaceholderIds, legacyEditor });
 }
 
 export function tally(candidate, votes, frozen, diff) {
@@ -332,14 +337,22 @@ async function proposals(ctx) {
   return { answers, critiques };
 }
 
-async function edit(ctx, phase, fields, validate, checkOversize = null) {
+async function edit(ctx, phase, fields, validate) {
   const { editors } = ctx.state.checkpoint;
   const order = editorOrderFor(ctx.state, phase);
   const synth = phase === "SYNTH";
+  // A resumed editor must reproduce both the original input hash and the
+  // original accept/rotate decision, including on a compression retry.
+  const legacyEditor = !ctx.state.checkpoint.editorProse;
   const task = synth
     ? "Synthesize a complete decision register from the revised positions. Use contiguous IDs D1, D2, ... ."
     : "Address every active blocker by blockerId. Replace only the cited target or add the next contiguous ID. Never repeat an ID, edit a frozen item or make a no-op.";
-  const plainEnglish = `${task} Write concise plain English only, no speculative pseudocode, code, backticks or semicolons.`;
+  const plainEnglish = legacyEditor
+    ? `${task} Write concise plain English only, no speculative pseudocode, code, backticks or semicolons.`
+    : `${task} Write plain English without code, pseudocode, braces or backticks. Aim for ${EDITOR_TARGET} UTF-8 bytes including JSON overhead. ` +
+      (synth ? "Group related points into short decisions. Omit repetition and keep material disagreements."
+        : `The patched register must also fit in ${MAX_REGISTER} bytes. Keep replacements short and preserve frozen decisions.`);
+  const failures = [];
   for (let i = 0; i < order.length; i++) {
     const provider = order[i];
     const slots = editors[phase] ??= [];
@@ -347,22 +360,38 @@ async function edit(ctx, phase, fields, validate, checkOversize = null) {
     slots[i] = provider;
     const schema = synth ? register : patch;
     const request = prompt(ctx, provider, schema, plainEnglish, fields);
-    const [candidate] = await dispatch(ctx, phase, [request], validate, {
+    let reason = "no usable response";
+    function check(output, opts) {
+      const valid = validate(output, { ...opts, legacyEditor });
+      if (!valid) {
+        // Only emit fixed labels and sizes, never rejected provider text.
+        const size = bytes(output ?? null);
+        reason = size > MAX_REGISTER ? `${size} bytes exceeds the limit of ${MAX_REGISTER}` : "invalid editor response";
+      }
+      return valid;
+    }
+    const [candidate] = await dispatch(ctx, phase, [request], check, {
       editor: true,
-      onOversize: checkOversize ? (job, output) => {
-        const oversize = checkOversize(output);
-        if (!oversize) return null;
-        const compressFields = synth ? {} : fields;
+      onOversize(job, output) {
+        const valid = validate(output, { checkSize: false, legacyEditor });
+        if (!valid) return null;
+        // Both the wire JSON and normalized register must fit. Patches
+        // can overflow the register even when the operations are small.
+        const actualBytes = synth && legacyEditor ? bytes(valid) : Math.max(bytes(output), bytes(valid));
+        if (actualBytes <= MAX_REGISTER) return null;
         const draftKey = synth ? "previousCandidate" : "previousPatch";
+        const draft = synth ? valid : output;
         return {
-          actualBytes: oversize.actualBytes, limit: MAX_REGISTER,
-          prompt: makeCompressPrompt(ctx, job.provider, schema, plainEnglish, compressFields, draftKey, oversize.draft, oversize.actualBytes, MAX_REGISTER),
+          actualBytes, limit: MAX_REGISTER,
+          prompt: makeCompressPrompt(ctx, job.provider, schema, plainEnglish, synth ? {} : fields, draftKey, draft, actualBytes, MAX_REGISTER),
         };
-      } : null,
+      },
     });
     if (candidate) return candidate;
+    failures.push(`${provider} ${reason}`);
   }
-  throw new Halt("deadlock", `${phase} editor rotation exhausted`);
+  if (legacyEditor) throw new Halt("deadlock", `${phase} editor rotation exhausted`);
+  throw new Halt(synth ? "incomplete" : "deadlock", `${phase} editor rotation exhausted (${failures.join(", ")})`);
 }
 
 async function converge(ctx, result) {
@@ -374,12 +403,7 @@ async function converge(ctx, result) {
     // positions for the editor, without forwarding the provider map.
     peerPositionsABC: ctx.state.checkpoint.shuffle[providers[i]].map(p => providers.indexOf(p) + 1),
   }));
-  let candidate = await edit(ctx, "SYNTH", { positions }, validateRegister, output => {
-    const valid = validateRegister(output, { checkSize: false });
-    if (!valid) return null;
-    const actualBytes = bytes(valid);
-    return actualBytes > MAX_REGISTER ? { actualBytes, draft: valid } : null;
-  });
+  let candidate = await edit(ctx, "SYNTH", { positions }, validateRegister);
   let frozen = [], diff = [];
   const rejected = new Set();
   const { maxRounds } = ctx.evidence;
@@ -403,13 +427,7 @@ async function converge(ctx, result) {
     if (stop) return stop;
     rejected.add(candidateHash);
     const next = await edit(ctx, `PATCH_R${round + 1}`, { candidate, frozen, blockers: count.eligible },
-      (v, opts) => applyPatch(v, candidate, count.eligible, opts),
-      output => {
-        const patched = applyPatch(output, candidate, count.eligible, { checkSize: false });
-        if (!patched) return null;
-        const actualBytes = Math.max(bytes(output), bytes(patched));
-        return actualBytes > MAX_REGISTER ? { actualBytes, draft: output } : null;
-      });
+      (v, opts) => applyPatch(v, candidate, count.eligible, opts));
     diff = next.decisions.flatMap((after, i) => {
       const before = candidate.decisions[i] ?? null;
       return before?.text === after.text ? [] : [{ before, after }];
@@ -439,6 +457,7 @@ function collectSubFallbackSeats(state) {
 function markdown(result) {
   const { candidate, ballots, dissents, status, stopReason } = result;
   const approved = ballots.filter(v => v.verdict === "APPROVE").length;
+  const voteSummary = ballots.length ? `${approved}/3 approved` : "no vote recorded for this round";
   const overview = {
     consensus: "All three reviewers approved the decision register.",
     majority: "Two reviewers approved the register. One still objects.",
@@ -449,7 +468,7 @@ function markdown(result) {
   const decisions = candidate?.decisions ?? [];
   const summary = `${overview} ${decisions.map(d => d.text).join(" ")}`.trim().split(/\s+/);
   const lines = ["# Executive summary", "", summary.slice(0, 197).join(" ") + (summary.length > 197 ? "…" : ""),
-    "", "## Decision Register", "", `${status} — ${stopReason} (${approved}/3 approved)`, "",
+    "", "## Decision Register", "", `${status} — ${stopReason} (${voteSummary})`, "",
     ...(result.seats ? [`Seats (${result.seatRoster}): ${result.seats.map(s => `${s.provider}=${s.model}${s.source === "override" ? "*" : ""}`).join(", ")}`, ""] : []),
     ...(result.subFallbackSeats?.length ? [
       `Subscription fallback ($0 API): ${result.subFallbackSeats.map(s => `${s.provider}=${s.model} via ${s.transport} (${s.attempts}x)`).join(", ")}`,

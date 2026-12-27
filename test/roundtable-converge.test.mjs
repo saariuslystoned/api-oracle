@@ -339,6 +339,109 @@ test("SYNTH and PATCH reject bad IDs, pseudocode, oversize UTF-8, unrelated/froz
   assert.notEqual(hash(added), hash(register));
 });
 
+test("editor validation permits prose punctuation, still rejects statements, and hashes the exact decision put to a vote", async t => {
+  const text = "Keep the draft (including variants); publish after a separate review.";
+  const decision = text => ({ decisions: [{ decisionId: "D1", text }] });
+  const eligible = [{ ...block(), blockerId: "B1" }];
+  assert.deepEqual(validateRegister(decision(text)), decision(text));
+  assert.equal(validateRegister(decision(text), { legacyEditor: true }), null);
+  assert.ok(validateRegister(decision("Document return values; include an example.")));
+  for (const bad of ["send(); retry()", "x = 1; y = 2", "return result;", "Step;run()", "count++; save()", "const x = y", "Use `code`", "TBD"]) {
+    assert.equal(validateRegister(decision(bad)), null, bad);
+    assert.equal(applyPatch({ ops: [{ ...replacement, text: bad }] }, register, eligible), null, bad);
+  }
+  const revised = "Stage each copy; keep a separate revision for each draft.";
+  const f = fixture(t, call => {
+    if (call.phase === "synth") return ok(decision(text));
+    if (call.phase === "patch") return ok({ ops: [{ ...replacement, text: revised }] });
+    return answer(call);
+  });
+  assert.equal((await f.start()).status, "consensus");
+  for (const phase of ["synth", "patch"]) {
+    const calls = f.calls.filter(c => c.phase === phase);
+    assert.equal(calls.length, 1);
+    assert.doesNotMatch(calls[0].payload.system, /or semicolons/);
+  }
+  const votes = f.calls.filter(c => c.phase === "vote");
+  assert.equal(votes.length, 6);
+  for (const c of votes) {
+    const expected = decision(c.input.diff.length ? revised : text);
+    assert.deepEqual(c.input.candidate, expected);
+    assert.equal(c.input.candidateHash, hash(expected));
+  }
+  const attempts = f.calls.length;
+  assert.equal((await f.resume()).status, "consensus");
+  assert.equal(f.calls.length, attempts);
+});
+
+test("editor size guidance leaves headroom and exhausted synthesis is distinct from voted disagreement", async t => {
+  const sized = n => {
+    const value = { decisions: [{ decisionId: "D1", text: "Preserve the original. " }] };
+    value.decisions[0].text += "x".repeat(n - Buffer.byteLength(JSON.stringify(value)));
+    return value;
+  };
+  assert.ok(validateRegister(sized(MAX_REGISTER)));
+  assert.equal(validateRegister(sized(MAX_REGISTER + 1)), null);
+  const f = fixture(t, call => {
+    if (call.phase !== "synth") return answer(call);
+    const retry = Boolean(call.input.previousCandidate);
+    return ok(sized(MAX_REGISTER + (retry ? 73 : 259)));
+  });
+  const r = await f.start();
+  assert.equal(r.status, "incomplete");
+  assert.equal(r.candidateHash, null);
+  assert.deepEqual(r.ballots, []);
+  assert.match(r.stopReason, /SYNTH.*12361.*12288/);
+  assert.doesNotMatch(r.stopReason, /Preserve the original/);
+  const md = read(f.file("decision.md"));
+  assert.match(md, /no vote/i);
+  assert.doesNotMatch(md, /0\/3 approved|could not agree/);
+  for (const provider of panel) {
+    const calls = f.calls.filter(c => c.phase === "synth" && c.provider === provider);
+    assert.equal(calls.length, 2);
+    assert.match(calls[0].payload.system, /8192/);
+    assert.match(calls[1].payload.system, /12547 UTF-8 bytes.*12288-byte limit/);
+    assert.match(calls[1].payload.system, /8192/);
+  }
+  const count = f.calls.length;
+  assert.equal((await f.resume()).stopReason, r.stopReason);
+  assert.equal(f.calls.length, count);
+});
+
+test("an oversized response that normalizes below the limit still gets its bounded retry", async t => {
+  const f = fixture(t, call => call.phase === "synth" && !call.input.previousCandidate
+    ? ok({ decisions: [{ decisionId: "D1", text: "Keep the original." + " ".repeat(MAX_REGISTER) }] })
+    : answer(call));
+  assert.equal((await f.start()).status, "consensus");
+  const calls = f.calls.filter(c => c.phase === "synth");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].provider, calls[1].provider);
+  assert.equal(calls[1].input.previousCandidate.decisions[0].text, "Keep the original.");
+});
+
+test("pre-upgrade editor checkpoints keep the original prompt, rotation and billed responses on resume", async t => {
+  const f = fixture(t, (call, calls) => {
+    if (call.phase === "synth" && calls.filter(c => c.phase === "synth").length === 1) {
+      return ok({ decisions: [{ decisionId: "D1", text: "Stage a copy; check it first." }] });
+    }
+    return answer(call);
+  });
+  assert.equal((await f.start({ maxUsd: 1 })).status, "budget_exhausted");
+  assert.equal(f.calls.length, 0);
+  const cp = json(f.file("checkpoint.json"));
+  delete cp.editorProse;
+  writeFileSync(f.file("checkpoint.json"), JSON.stringify(cp));
+  const result = await f.resume({ maxUsd: 50 });
+  assert.equal(result.status, "consensus");
+  assert.equal(f.calls.filter(c => c.phase === "synth").length, 2);
+  for (const c of f.calls.filter(c => ["synth", "patch"].includes(c.phase))) {
+    assert.match(c.payload.system, /backticks or semicolons\.$/);
+  }
+  const attempts = f.calls.length;
+  assert.equal((await f.resume()).candidateHash, result.candidateHash);
+  assert.equal(f.calls.length, attempts);
+});
+
 test("reviewers retry malformed ballots once, editors rotate across all 3 providers on rejection; exhaustion has distinct outcomes", async t => {
   for (const phase of ["vote", "synth", "patch"]) for (const recover of [true, false]) {
     const f = fixture(t, (call, calls) => {
@@ -346,7 +449,7 @@ test("reviewers retry malformed ballots once, editors rotate across all 3 provid
       return recover && calls.filter(c => c.phase === phase).length > 1 ? answer(call) : ok({});
     });
     const r = await f.start();
-    assert.equal(r.status, recover ? "consensus" : phase === "vote" ? "incomplete" : "deadlock");
+    assert.equal(r.status, recover ? "consensus" : phase === "patch" ? "deadlock" : "incomplete");
     const attempts = f.calls.filter(c => c.phase === phase && (phase !== "vote" || c.provider === "openai"));
     assert.equal(attempts.length, phase === "vote" ? (recover ? 3 : 2) : (recover ? 2 : 3));
     assert.equal(attempts[0].provider === attempts[1].provider, phase === "vote");
