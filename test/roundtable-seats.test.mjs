@@ -267,6 +267,11 @@ test("shipped CLI echoes resolved seats in text and JSON and exits non-zero on i
     const j = JSON.parse(converge("--seat-model", "anthropic=claude-opus-5-5", "--json").stdout);
     assert.equal(j.seatRoster, "override");
     assert.equal(j.panel[1].model, "claude-opus-5-5");
+    const opus = converge("--seat-model", "anthropic=claude-opus-5-6", "--json");
+    assert.equal(opus.status, 0, opus.stderr);
+    const panel = JSON.parse(opus.stdout);
+    assert.equal(panel.seatRoster, "override");
+    assert.deepEqual(panel.panel.map(seat => seat.model), ["gpt-6.3-astra", "claude-opus-5-6", "gemini-4-carbon"]);
     const bad = converge("--seat-model", "anthropic=opus");
     assert.notEqual(bad.status, 0);
     assert.match(bad.stderr, /alias "opus" refused/);

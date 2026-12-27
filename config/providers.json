@@ -360,7 +360,7 @@
     },
     "seatOverrideAllowlist": {
       "openai": ["gpt-6.2-sol"],
-      "anthropic": ["claude-opus-5-5", "claude-sonnet-5-5"],
+      "anthropic": ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5"],
       "gemini": ["gemini-4-neon"]
     },
     "deprecatedSeatModels": {
