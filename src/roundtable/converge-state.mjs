@@ -291,7 +291,7 @@ export async function withRun(options, pinned, validateEvidence, execute) {
     const evidence = resume ? readJson(join(dir, "evidence.json")) : pinned;
     const checkpoint = resume ? readJson(join(dir, "checkpoint.json")) : {
       runId, startedAt: (deps.now ?? Date.now)(), evidenceHash: hash(evidence), maxUsd,
-      inputs: {}, editors: {}, shuffle: {},
+      inputs: {}, editors: {}, shuffle: {}, editorProse: true,
     };
     if (checkpoint.runId !== runId || checkpoint.evidenceHash !== hash(evidence) || !validateEvidence(evidence)) {
       throw new Error("converge: pinned R0 hash mismatch");
