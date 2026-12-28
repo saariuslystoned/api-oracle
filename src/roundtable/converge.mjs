@@ -65,6 +65,16 @@ function matches(schema, value, opts = {}) {
     schema.required.every(k => Object.hasOwn(value, k) && matches(schema.properties[k], value[k], opts));
 }
 
+// Only schema-owned field names can reach a diagnostic or retry prompt.
+function validationIssue(schema, value) {
+  if (typeof value !== "object" || Array.isArray(value)) return { outputIssue: "schema_invalid" };
+  const field = schema.required.find(k => !Object.hasOwn(value, k) || !matches(schema.properties[k], value[k]));
+  if (field) return { outputIssue: "schema_invalid", invalidField: field };
+  if (!matches(schema, value)) return { outputIssue: "schema_invalid" };
+  if (schema === ballot && bytes(value) > MAX_REGISTER) return { outputIssue: "phase_too_large" };
+  return { outputIssue: "phase_invalid" };
+}
+
 function readBrief(path) {
   try { return readFileSync(path === "-" ? 0 : path, "utf8"); }
   catch { throw new Error("converge: cannot read --brief"); }
@@ -366,7 +376,7 @@ async function edit(ctx, phase, fields, validate) {
       if (!valid) {
         // Only emit fixed labels and sizes, never rejected provider text.
         const size = bytes(output ?? null);
-        reason = size > MAX_REGISTER ? `${size} bytes exceeds the limit of ${MAX_REGISTER}` : "invalid editor response";
+        reason = opts.issue ?? (size > MAX_REGISTER ? `${size} bytes exceeds the limit of ${MAX_REGISTER}` : "invalid editor response");
       }
       return valid;
     }
@@ -522,7 +532,7 @@ export async function runConverge(options) {
     options.onReady?.(runId, plan);
     const result = { runId, dir: state.dir, ...panelSeats(evidence.panel), candidateHash: null, ballots: [], dissents: [] };
     let stop;
-    try { stop = await converge({ state, evidence, cfg, deps, subFallback, quotaClosedProviders: new Set() }, result); }
+    try { stop = await converge({ state, evidence, cfg, deps, subFallback, validationIssue, quotaClosedProviders: new Set() }, result); }
     catch (e) {
       if (!(e instanceof Halt)) throw e;
       stop = e;

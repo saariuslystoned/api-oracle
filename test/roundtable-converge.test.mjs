@@ -483,6 +483,99 @@ test("Anthropic content refusal survives settlement and resume without quota rot
   assert.deepEqual(f.closed, []);
 });
 
+test("rejected panel output gets a safe reason and a distinct, bounded correction only for that seat", async t => {
+  const marker = "private-rejected-marker";
+  for (const [issue, response, guidance] of [
+    ["invalid_json", { text: marker + '{"x":1}' }, /double-quoted keys/],
+    ["null_json", { text: "null" }, /never null/],
+    ["null_json", { json: null }, /never null/],
+    ["output_too_large", { json: { rationale: marker.repeat(3500) } }, /Shorten the response/],
+    ["truncated", { text: marker, meta: { stopReason: "MAX_TOKENS" } }, /cut off/],
+    ["thinking_budget_exhausted", { errorCode: "thinking_budget_exhausted" }, /reserve enough tokens/],
+    ["schema_invalid", { json: { [marker]: true } }, /schema_invalid \(decisions\)/],
+    ["phase_invalid", { json: { ...answer({ phase: "blind" }).json, decisions: [] } }, /nonempty lists/],
+  ]) {
+    let sent = 0;
+    const f = fixture(t, c => c.provider === "gemini" && c.phase === "blind" && !sent++
+      ? { ok: true, usage, ...response } : answer(c));
+    const result = await f.start();
+    assert.equal(result.status, "consensus", issue);
+    const calls = f.calls.filter(c => c.phase === "blind");
+    assert.equal(calls.length, 4);
+    const [first, retry] = calls.filter(c => c.provider === "gemini");
+    assert.match(retry.payload.system, guidance);
+    assert.equal(retry.payload.user, first.payload.user);
+    assert.deepEqual(retry.payload.schema, first.payload.schema);
+    assert.ok(!JSON.stringify(retry.payload).includes(marker));
+    const cp = json(f.file("checkpoint.json"));
+    const slot = "R1_BLIND:gemini";
+    assert.ok(cp.inputs[slot + ":correct"]);
+    assert.notEqual(cp.inputs[slot], cp.inputs[slot + ":correct"]);
+    const row = f.journal().find(e => e.entry?.outputIssue === issue);
+    assert.equal(row.output, null);
+    assert.equal(row.entry.ok, true);
+    assert.equal(row.entry.refusal, false);
+    assert.equal(f.effective().find(e => e.attemptId === row.attemptId).outputIssue, issue);
+    for (const name of readdirSync(f.dir)) assert.ok(!read(f.file(name)).includes(marker), name);
+    assert.ok(!read(f.ledgerFile).includes(marker));
+    const count = f.calls.length;
+    assert.equal((await f.resume()).actualSpentUsd, result.actualSpentUsd);
+    assert.equal(f.calls.length, count);
+  }
+});
+
+test("corrective retries survive interruption after reservation without replaying accepted seats", async t => {
+  const f = fixture(t, c => c.provider === "openai" && c.phase === "blind" && !c.payload.system.includes("Correction for")
+    ? { ok: true, usage, text: "{bad" } : answer(c));
+  f.deps.afterDurableWrite = (kind, events) => {
+    if (kind === "RESERVATIONS_FSYNC" && events.some(e => e.slot.endsWith(":correct"))) throw new Error("test crash");
+  };
+  await assert.rejects(f.start(), /test crash/);
+  assert.equal(f.calls.length, 3);
+  f.deps.afterDurableWrite = undefined;
+  f.advance(700_000);
+  const result = await f.resume({ reconcileAmbiguous: true });
+  assert.equal(result.status, "consensus");
+  assert.equal(result.uncertainSpentUsd, 0);
+  assert.equal(f.calls.filter(c => c.phase === "blind").length, 4);
+  const corrections = f.journal().filter(e => e.slot === "R1_BLIND:openai:correct");
+  assert.equal(corrections.length, 2);
+  assert.equal(corrections[0].inputHash, corrections[1].inputHash);
+});
+
+test("quota rotation retains the correction without retrying accepted peers or resetting the cap", async t => {
+  let calls = 0;
+  const f = fixture(t, c => {
+    if (c.provider !== "gemini" || c.phase !== "blind") return answer(c);
+    if (++calls === 1) return { ok: true, usage, text: "malformed" };
+    if (calls === 2) return { ok: false, status: 429, error: "RESOURCE_EXHAUSTED: You exceeded your current quota" };
+    return ok({ ...answer(c).json, risks: "wrong type" });
+  });
+  const r = await f.start();
+  assert.equal(r.status, "incomplete");
+  assert.equal(r.stopReason, "gemini exhausted attempts for R1_BLIND: schema_invalid (risks)");
+  const attempts = f.calls.filter(c => c.provider === "gemini");
+  assert.equal(attempts.length, 3);
+  assert.match(attempts[1].payload.system, /Correction for invalid_json/);
+  assert.equal(attempts[2].payload.system, attempts[1].payload.system);
+  assert.equal(f.calls.length, 5);
+  assert.equal((await f.resume()).stopReason, r.stopReason);
+  assert.equal(f.calls.length, 5);
+});
+
+test("a correction shares the two-attempt cap with compression and propagates its final failure", async t => {
+  const f = fixture(t, c => {
+    if (c.phase !== "blind" || c.provider !== "openai") return answer(c);
+    return c.payload.system.includes("Correction for") ?
+      ok({ ...answer(c).json, rationale: "x".repeat(MAX_POSITION) }) : ok({});
+  });
+  const r = await f.start();
+  assert.equal(r.status, "incomplete");
+  assert.match(r.stopReason, /openai exhausted attempts for R1_BLIND: phase_too_large/);
+  assert.equal(f.calls.length, 4);
+  assert.ok(!Object.keys(json(f.file("checkpoint.json")).inputs).some(k => k.endsWith(":compress")));
+});
+
 test("truncation preserves the worker error code without marking a refusal", async t => {
   const f = fixture(t, c => c.provider === "anthropic"
     ? { ok: true, usage, meta: { stopReason: "max_tokens" }, errorCode: "max_tokens_truncated" } : answer(c));
@@ -1218,7 +1311,7 @@ test("Fix 1 (oversize != discard): SYNTH, PATCH, R1_BLIND and R2_CRITIQUE compre
   });
   const resCap = await fCap.start();
   assert.equal(resCap.status, "incomplete");
-  assert.equal(resCap.stopReason, "openai exhausted attempts for R1_BLIND");
+  assert.equal(resCap.stopReason, "openai exhausted attempts for R1_BLIND: phase_too_large");
   assert.equal(
     fCap.calls.filter(c => c.phase === "blind" && c.provider === "openai").length,
     2,

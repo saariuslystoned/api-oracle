@@ -522,19 +522,31 @@ test("6. Schema validation, placeholder/monologue rejection, secret screening & 
   assert.equal(rRetry.status, "consensus");
   assert.equal(anthSubCount, 2, "placeholder/monologue output on sub-fallback was rejected and retried once");
 
-  // 6b. Persistent malformed JSON on subscription fallback halts closed (never drops seat).
+  const [first, retry] = fRetry.subCalls.filter(c => c.phase === "blind");
+  assert.match(retry.payload.system, /Correction for schema_invalid \(decisions\)/);
+  assert.equal(first.payload.user, retry.payload.user);
+  assert.doesNotMatch(retry.payload.system, /TODO|rethink/);
+
+  // 6b. A successful CLI envelope can still contain unusable model JSON.
   const fBad = createFixture(t, {
     closures: { anthropic: { reason: "quota", until: null } },
     subRespond() {
-      return { ok: true, text: "Not valid JSON at all" };
+      return parseClaudeJsonOutput(JSON.stringify({
+        subtype: "success", result: "Rejected invalid answer", stop_reason: "end_turn",
+      }), "claude-fable-5-2");
     },
   });
   const rBad = await fBad.start();
   assert.equal(rBad.status, "incomplete");
-  assert.match(rBad.stopReason, /^anthropic subscription fallback failed during R1_BLIND \(exhausted_attempts via sub-fallback:claude;/);
-  assert.match(rBad.stopReason, /fresh 'oracle roundtable converge' run/);
-  assert.match(rBad.stopReason, /--no-sub-fallback/);
-  assert.doesNotMatch(rBad.stopReason, /--resume/);
+  assert.equal(rBad.stopReason, "anthropic exhausted attempts for R1_BLIND: invalid_json");
+  assert.doesNotMatch(rBad.stopReason, /credits|subscription|end_turn/);
+  const badRows = fBad.effective().filter(e => e.provider === "anthropic");
+  assert.equal(badRows.length, 2);
+  assert.ok(badRows.every(e => e.ok && e.outputIssue === "invalid_json" && e.stopReason === "end_turn" && e.costUsd === 0));
+  assert.match(fBad.subCalls[1].payload.system, /Correction for invalid_json/);
+  assert.doesNotMatch(read(fBad.file("journal.jsonl")), /Rejected invalid answer/);
+  assert.match(read(fBad.file("decision.md")), /invalid_json/);
+  assert.equal((await fBad.resume()).stopReason, rBad.stopReason);
   assert.equal(fBad.subCalls.length, 2, "bounded at 2 non-quota attempts before halting");
 
   // 6c. Envelope parsers reject silent model downgrade and monologue-prefixed JSON.
@@ -575,7 +587,9 @@ test("6. Schema validation, placeholder/monologue rejection, secret screening & 
   });
   const rSecret = await fSecret.start();
   assert.equal(rSecret.status, "incomplete");
-  assert.match(rSecret.stopReason, /^anthropic subscription fallback failed during R1_BLIND \(exhausted_attempts via sub-fallback:claude;/);
+  assert.match(rSecret.stopReason, /anthropic R1_BLIND: screen_rejected/);
+  assert.equal(fSecret.subCalls.length, 1);
+  assert.ok(!read(fSecret.ledgerFile).includes(secret));
   for (const name of ["journal.jsonl", "decision.md", "result.json"]) {
     assert.ok(!read(fSecret.file(name)).includes(secret), `${name} must never contain unredacted secret`);
   }
@@ -1006,12 +1020,15 @@ setInterval(() => {}, 10000);
     roundtable: { subFallback: { claudeBin: hungHarness } },
   });
   const started = Date.now();
+  // On macOS a freshly written executable can take over 300ms just to start.
+  // Give the harness time to install the signal handler that this test exercises.
+  const timeoutMs = process.platform === "darwin" ? 1_000 : 300;
   // Disable parent-side timeout (`parentTimeoutMs: 0`) so ONLY sub-fallback-worker.mjs's independent child-side timer can terminate the run!
   const res = await callSubFallbackChild(
     spec,
     { system: "Return JSON", user: "{}", schema: { type: "object" } },
     {
-      timeoutMs: 300,
+      timeoutMs,
       parentTimeoutMs: 0,
       authFn: async () => ({ ok: true, subAuth: "claude.ai:max" }),
     },
@@ -1022,7 +1039,7 @@ setInterval(() => {}, 10000);
   assert.equal(res.timeout, true);
   assert.equal(res.errorCode, "timeout");
   assert.equal(res.subAuth, "claude.ai:max");
-  assert.ok(elapsed >= 250 && elapsed < 5_000, `expected worker-side deadline (~800ms with SIGKILL grace), got ${elapsed}ms`);
+  assert.ok(elapsed >= timeoutMs - 50 && elapsed < 5_000, `expected worker-side deadline with SIGKILL grace, got ${elapsed}ms`);
 
   const recorded = readJson(pidsFile);
   assert.ok(Number.isInteger(recorded.childPid) && recorded.childPid > 0);
@@ -1064,7 +1081,7 @@ setInterval(() => {}, 10000);
     timeoutSpec,
     { system: "Return JSON", user: "{}", schema: { type: "object" } },
     {
-      timeoutMs: 250,
+      timeoutMs: process.platform === "darwin" ? 1_000 : 250,
       parentTimeoutMs: 0,
       authFn: async () => ({ ok: true, subAuth: "claude.ai:max" }),
     },
