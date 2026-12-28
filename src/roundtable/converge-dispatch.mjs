@@ -231,17 +231,80 @@ export function jobTokensFit(facts, { system, user, schema }) {
   return tokens <= Buffer.byteLength(JSON.stringify(facts)) + STEP_HEADROOM;
 }
 
-// Keep only screened model JSON. In particular never journal stderr,
-// transport errors, arbitrary usage metadata, or malformed response text.
-function safeOutput(res) {
+// Only fixed codes and names from the local schema may describe rejected output.
+// Never journal parser errors, rejected text, or model-supplied field names.
+const corrections = {
+  invalid_json: "Return one valid JSON object with double-quoted keys, no trailing commas, commentary or fences.",
+  null_json: "Return a complete JSON object, never null.",
+  output_too_large: "Shorten the response to fit the stated byte limit including JSON syntax.",
+  phase_too_large: "Keep the complete response under the phase byte limit.",
+  truncated: "The response was cut off. Use shorter values and finish the JSON object.",
+  thinking_budget_exhausted: "Use less reasoning and reserve enough tokens for the complete JSON object.",
+  schema_invalid: "Match every required field and type exactly. Omit extra fields, placeholders and commentary.",
+  phase_invalid: "Recheck the phase requirements, including any required nonempty lists, IDs and candidate hash.",
+  provider_error: "Return a complete response matching the requested schema.",
+  serialization_failed: "Return a simple, shallow JSON object.",
+  unknown_output: "Return a concise, complete JSON object matching the schema.",
+};
+
+function readOutput(res) {
+  if (res.errorCode === "thinking_budget_exhausted") return { outputIssue: "thinking_budget_exhausted" };
+  if (["MAX_TOKENS", "max_tokens", "max_output_tokens", "CONTINUATION"].includes(res.meta?.stopReason) ||
+      res.errorCode === "max_tokens_truncated") return { outputIssue: "truncated" };
+  if (res.errorCode) return { outputIssue: "provider_error" };
+  if (res.json === null && res.text == null) return { outputIssue: "null_json" };
+  let output, raw;
+  try { output = res.json ?? JSON.parse(res.text); }
+  catch { return { outputIssue: "invalid_json" }; }
+  if (output === null) return { outputIssue: "null_json" };
+  try { raw = JSON.stringify(output); }
+  catch { return { outputIssue: "serialization_failed" }; }
+  if (!raw || Buffer.byteLength(raw) > MAX_OUTPUT_BYTES) return { outputIssue: "output_too_large" };
   try {
-    const value = res.json ?? JSON.parse(res.text);
-    const raw = JSON.stringify(value);
-    if (Buffer.byteLength(raw) > MAX_OUTPUT_BYTES) return null;
     screen(raw);
-    JSON.stringify(value, (_, v) => typeof v === "string" ? screen(v) : v);
-    return value;
-  } catch { return null; }
+    JSON.stringify(output, (_, v) => typeof v === "string" ? screen(v) : v);
+  } catch { return { outputIssue: "screen_rejected" }; }
+  return { output };
+}
+
+function commitResponse(state, job, entry, res) {
+  let output = null;
+  if (entry.ok) {
+    const parsed = readOutput(res);
+    if (parsed.outputIssue) entry.outputIssue = parsed.outputIssue;
+    else if (job.validate(parsed.output, {})) output = parsed.output;
+    else if (job.onOversize?.(job, parsed.output)) {
+      // Keep only a screened, otherwise valid draft for the existing compression path.
+      entry.outputIssue = "phase_too_large";
+      output = parsed.output;
+    } else {
+      Object.assign(entry, job.validationIssue(job.payload.schema, parsed.output));
+    }
+  }
+  state.settle(state.record("RESPONSE_COMMITTED", entry.attemptId, { entry, output }));
+}
+
+function issueFor(job, response) {
+  const { outputIssue, invalidField } = response.entry;
+  if (outputIssue === "screen_rejected") {
+    throw new Halt("incomplete", `${job.provider} ${job.phase}: screen_rejected (output withheld, review the brief before retrying)`);
+  }
+  // Older journals stored only null. Do not infer a cause from end_turn.
+  const code = Object.hasOwn(corrections, outputIssue) ? outputIssue : "unknown_output";
+  const label = job.payload.schema.required.includes(invalidField) ? `${code} (${invalidField})` : code;
+  return { label, hint: corrections[code] };
+}
+
+function correctionJob(ctx, job, prompt, rejected) {
+  const { label, hint } = issueFor(job, rejected);
+  const system = `${prompt.system}\nCorrection for ${label}: ${hint}`;
+  return makeJob(ctx, job.phase, { ...prompt, system }, `${job.slot}:correct`);
+}
+
+function attemptsExhausted(job, response) {
+  const { provider, phase } = job;
+  const detail = response?.entry.ok ? `: ${issueFor(job, response).label}` : "";
+  return new Halt("incomplete", `${provider} exhausted attempts for ${phase}${detail}`);
 }
 
 function diagnosticCode(value) {
@@ -275,11 +338,11 @@ function subFallbackUnavailableMessage(provider, spec, runId) {
   try { return screen(detail); } catch { return base; }
 }
 
-function subFallbackFailedMessage(provider, phase, entry, { exhausted = false } = {}) {
+function subFallbackFailedMessage(provider, phase, entry) {
   const base = `${provider} subscription fallback failed`;
   const cause = diagnosticCode(entry?.errorCode)
     ?? diagnosticCode(entry?.stopReason)
-    ?? (exhausted ? "exhausted_attempts" : "harness_error");
+    ?? "harness_error";
   const transport = diagnosticCode(entry?.transport);
   const via = transport ? ` via ${transport}` : "";
   const detail = `${base} during ${phase} (${cause}${via}; check subscription CLI rate limits/health or restore ${provider} API credits, then start a fresh 'oracle roundtable converge' run or pass '--no-sub-fallback')`;
@@ -486,9 +549,7 @@ async function attemptSubFallback({ state, deps }, job) {
     ...(errorCode ? { errorCode } : {}),
     ...(member.seatSource ? { seatSource: member.seatSource } : {}),
   };
-  const truncated = ["MAX_TOKENS", "max_tokens", "max_output_tokens", "CONTINUATION"].includes(res?.meta?.stopReason);
-  const output = ok && !res.errorCode && !truncated ? safeOutput(res) : null;
-  state.settle(state.record("RESPONSE_COMMITTED", attemptId, { entry, output }));
+  commitResponse(state, job, entry, res);
 }
 
 async function attempt(ctx, job) {
@@ -539,9 +600,7 @@ async function attempt(ctx, job) {
     ...(errorCode ? { errorCode } : {}),
     ...(member.seatSource ? { seatSource: member.seatSource } : {}),
   };
-  const truncated = ["MAX_TOKENS", "max_tokens", "max_output_tokens", "CONTINUATION"].includes(res.meta?.stopReason);
-  const output = ok && !res.errorCode && !truncated ? safeOutput(res) : null;
-  state.settle(state.record("RESPONSE_COMMITTED", attemptId, { entry, output }));
+  commitResponse(state, job, entry, res);
 }
 
 // Run one wave at a time. The next retry wave includes only missing/invalid
@@ -554,13 +613,20 @@ export async function dispatch(ctx, phase, prompts, validate, opts = false) {
   state.checkpointPhase({ phase });
   for (;;) {
     const results = [], pending = [];
-    for (const job of jobs) {
-      const history = [...state.attempts.values()].filter(a => a.intent.slot === job.slot);
+    for (const [index, job] of jobs.entries()) {
+      // A correction has a distinct pinned payload, but shares this seat's
+      // attempt cap, quota rotation and reservation history across resumes.
+      const correctedSlot = `${job.slot}:correct`;
+      const history = [...state.attempts.values()].filter(a => a.intent.slot === job.slot || a.intent.slot === correctedSlot);
+      const rejected = history.find(a => a.response?.entry.ok)?.response;
       const previous = history.at(-1);
       const response = previous?.response;
       const nonQuotaAttempts = history.filter(a => !a.response?.entry.refusal).length;
       if (response?.entry.ok) {
-        const value = validate(response.output, { strictPlaceholders: !legacyAttempts.has(previous.intent.attemptId) });
+        const value = validate(response.output, {
+          strictPlaceholders: !legacyAttempts.has(previous.intent.attemptId),
+          issue: response.output === null ? issueFor(job, response).label : null,
+        });
         if (value) { results.push(value); continue; }
         const oversize = onOversize?.(job, response.output) ?? null;
         if (oversize) {
@@ -573,7 +639,10 @@ export async function dispatch(ctx, phase, prompts, validate, opts = false) {
           // phase for both panelists and editors (never a 3rd call after a prior
           // transient failure + oversized draft).
           if (cResponse?.entry.ok) {
-            const compressed = validate(cResponse.output, { strictPlaceholders: !legacyAttempts.has(cPrevious.intent.attemptId) });
+            const compressed = validate(cResponse.output, {
+              strictPlaceholders: !legacyAttempts.has(cPrevious.intent.attemptId),
+              issue: cResponse.output === null ? issueFor(job, cResponse).label : null,
+            });
             if (compressed || editor) { results.push(compressed); continue; }
           } else if (cResponse && !cResponse.entry.refusal) {
             if (cResponse.entry.subFallbackError) {
@@ -591,10 +660,7 @@ export async function dispatch(ctx, phase, prompts, validate, opts = false) {
             }
           } else if (cNonQuota >= 1 || nonQuotaAttempts + cNonQuota >= 2) {
             if (editor) { results.push(null); continue; }
-            if (cPrevious?.intent?.payer === "subscription") {
-              throw new Halt("incomplete", subFallbackFailedMessage(job.provider, phase, cResponse?.entry ?? cPrevious?.intent, { exhausted: true }));
-            }
-            throw new Halt("incomplete", `${job.provider} exhausted attempts for ${phase}`);
+            throw attemptsExhausted(job, cPrevious ? cResponse : response);
           }
           const compressJob = makeJob(ctx, phase, oversize.prompt, compressSlot);
           pending.push({
@@ -621,13 +687,10 @@ export async function dispatch(ctx, phase, prompts, validate, opts = false) {
           useSubFallback = true;
         }
       } else if (nonQuotaAttempts >= 2) {
-        if (previous?.intent?.payer === "subscription") {
-          throw new Halt("incomplete", subFallbackFailedMessage(job.provider, phase, response?.entry ?? previous?.intent, { exhausted: true }));
-        }
-        throw new Halt("incomplete", `${job.provider} exhausted attempts for ${phase}`);
+        throw attemptsExhausted(job, response);
       }
       pending.push({
-        ...job,
+        ...(rejected ? correctionJob(ctx, job, prompts[index], rejected) : job),
         ...(useSubFallback ? { subFallback: true, worstCaseUsd: 0 } : {}),
         previous,
         history,
@@ -655,8 +718,12 @@ export async function dispatch(ctx, phase, prompts, validate, opts = false) {
     for (const j of pending) {
       if (!j.subFallback && !j.key) resolveSlotOrFallback(ctx, j);
     }
+    // Persist the input hash for a new correction/compression slot before
+    // recording any intent that must replay against it after a crash.
+    if (pending.some(j => j.slot.endsWith(":correct") || j.slot.endsWith(":compress"))) state.checkpointPhase({});
     reserveWave(ctx, pending);
-    const settled = await Promise.allSettled(pending.map(j => attempt(ctx, j)));
+    const settled = await Promise.allSettled(pending.map(j =>
+      attempt(ctx, { ...j, validate, onOversize, validationIssue: ctx.validationIssue })));
     const failure = settled.find(r => r.status === "rejected");
     if (failure) throw failure.reason;
   }
