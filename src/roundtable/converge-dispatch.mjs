@@ -4,9 +4,10 @@ import { providerKeyFields } from "../keys.mjs";
 import { closeProvider, isQuotaRefusal, pricesFor, priceUsd, readClosures, speedMultiplierFor } from "../ledger.mjs";
 import { providerOpen } from "../router.mjs";
 import { keySlotsForProvider, nextRenewal, tryResolveBackupKey } from "../run.mjs";
+import { isSecretRuleFamily } from "../threads/redact.mjs";
 import {
   callWorkerChild, resolveRoundtableSeats, resolveRoundtableTimeoutMs,
-  roundtableCost, roundtableProfile, screen,
+  roundtableCost, roundtableProfile, screen, ScreenRejection,
 } from "./core.mjs";
 import { hash, processStart } from "./converge-state.mjs";
 import { callSubFallbackChild, sanitizeSubAuthLabel, subFallbackEnv, subFallbackSpec } from "./sub-fallback.mjs";
@@ -247,6 +248,13 @@ const corrections = {
   unknown_output: "Return a concise, complete JSON object matching the schema.",
 };
 
+// Apply the same allowlist before settlement and when rendering a replay.
+// Older screen_rejected entries have neither field.
+function screenDetails({ screenPass, screenRule }) {
+  if (screenPass !== "serialized" && screenPass !== "string_value") return null;
+  return { screenPass, screenRule: isSecretRuleFamily(screenRule) ? screenRule : "screen_error" };
+}
+
 function readOutput(res) {
   if (res.errorCode === "thinking_budget_exhausted") return { outputIssue: "thinking_budget_exhausted" };
   if (["MAX_TOKENS", "max_tokens", "max_output_tokens", "CONTINUATION"].includes(res.meta?.stopReason) ||
@@ -260,10 +268,15 @@ function readOutput(res) {
   try { raw = JSON.stringify(output); }
   catch { return { outputIssue: "serialization_failed" }; }
   if (!raw || Buffer.byteLength(raw) > MAX_OUTPUT_BYTES) return { outputIssue: "output_too_large" };
+  let screenPass = "serialized";
   try {
     screen(raw);
+    screenPass = "string_value";
     JSON.stringify(output, (_, v) => typeof v === "string" ? screen(v) : v);
-  } catch { return { outputIssue: "screen_rejected" }; }
+  } catch (error) {
+    const screenRule = error instanceof ScreenRejection ? error.rule : null;
+    return { outputIssue: "screen_rejected", screenPass, screenRule };
+  }
   return { output };
 }
 
@@ -271,8 +284,14 @@ function commitResponse(state, job, entry, res) {
   let output = null;
   if (entry.ok) {
     const parsed = readOutput(res);
-    if (parsed.outputIssue) entry.outputIssue = parsed.outputIssue;
-    else if (job.validate(parsed.output, {})) output = parsed.output;
+    if (parsed.outputIssue) {
+      entry.outputIssue = parsed.outputIssue;
+      if (parsed.outputIssue === "screen_rejected") {
+        // The provider's free-form stop reason could echo withheld text.
+        delete entry.stopReason;
+        Object.assign(entry, screenDetails(parsed));
+      }
+    } else if (job.validate(parsed.output, {})) output = parsed.output;
     else if (job.onOversize?.(job, parsed.output)) {
       // Keep only a screened, otherwise valid draft for the existing compression path.
       entry.outputIssue = "phase_too_large";
@@ -287,7 +306,9 @@ function commitResponse(state, job, entry, res) {
 function issueFor(job, response) {
   const { outputIssue, invalidField } = response.entry;
   if (outputIssue === "screen_rejected") {
-    throw new Halt("incomplete", `${job.provider} ${job.phase}: screen_rejected (output withheld, review the brief before retrying)`);
+    const details = screenDetails(response.entry);
+    const reason = details ? ` [${details.screenPass}/${details.screenRule}]` : "";
+    throw new Halt("incomplete", `${job.provider} ${job.phase}: screen_rejected${reason} (output withheld, review the brief before retrying)`);
   }
   // Older journals stored only null. Do not infer a cause from end_turn.
   const code = Object.hasOwn(corrections, outputIssue) ? outputIssue : "unknown_output";
