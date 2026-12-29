@@ -5,7 +5,7 @@ import { join, posix } from "node:path";
 import { ROOT, assertLiveConfig } from "../config.mjs";
 import { childEnv } from "../keys.mjs";
 import { canonicalGhRepo } from "../brief.mjs";
-import { containsUnredactedSecret } from "../threads/redact.mjs";
+import { unredactedSecretRule } from "../threads/redact.mjs";
 import { costFromIterations } from "../ledger.mjs";
 
 export const ROUNDTABLE_PROVIDERS = ["openai", "anthropic", "gemini"];
@@ -18,7 +18,7 @@ const ASSIGN_OP = String.raw`(?:\?\?=|\|\|=|&&=|[+?&|:-]?=(?!=))`;
 // at EOL/EOS, `;`, a key-value `,` separator, or a closing delimiter not
 // followed by a continuation/fallback/concatenation operator. Any chained
 // non-empty fallback, comment+fallback, multiline continuation, or assignment
-// stays unmasked for `containsUnredactedSecret`.
+// stays unmasked for the secret detector.
 const CONTINUATION_OP = String.raw`(?:\|\||\?\?|&&|\bor\b|\+|\?|:|\.|\/\*)`;
 const SKIP_COMMENT_LINES = String.raw`(?:[ \t]*(?:(?://|#)[^\r\n]*)?\r?\n)*`;
 const SAFE_FALLBACK_CHAIN = String.raw`(?:[ \t]*(?:\|\||\?\?|\bor\b)[ \t]*(?:""|\x27\x27|null\b|undefined\b|None\b))*`;
@@ -72,8 +72,16 @@ export function maskSafeEnvVarRefs(text) {
   return out;
 }
 
+export class ScreenRejection extends Error {
+  constructor(rule) {
+    super("roundtable: suspected secret; input refused");
+    this.rule = rule;
+  }
+}
+
 export function screen(text) {
-  if (containsUnredactedSecret(maskSafeEnvVarRefs(text))) throw new Error("roundtable: suspected secret; input refused");
+  const rule = unredactedSecretRule(maskSafeEnvVarRefs(text));
+  if (rule !== null) throw new ScreenRejection(rule);
   return text;
 }
 

@@ -497,6 +497,32 @@ process.stdout.write(events.map(e => JSON.stringify(e)).join("\\n") + "\\n");
   }
 });
 
+test("unexpected screening errors halt with a generic code and no exception details", async t => {
+  let reads = 0;
+  const f = createFixture(t, {
+    closures: { anthropic: { reason: "quota", until: null } },
+    subRespond: () => ok({
+      get rationale() {
+        if (++reads === 1) return "synthetic-first-read";
+        // Fail during the string-value pass, with a misleading rule on the error.
+        throw Object.assign(new Error("synthetic-exception"), { rule: "token" });
+      },
+    }),
+  });
+  const result = await f.start();
+  assert.equal(result.status, "incomplete");
+  assert.match(result.stopReason, /screen_rejected \[string_value\/screen_error\]/);
+  assert.deepEqual(result.ballots, []);
+  const row = f.journal().find(e => e.entry?.outputIssue === "screen_rejected");
+  assert.equal(row.output, null);
+  assert.equal(row.entry.screenRule, "screen_error");
+  assert.equal((await f.resume()).stopReason, result.stopReason);
+  assert.equal(f.subCalls.length, 1);
+  for (const path of [f.ledgerFile, f.file("journal.jsonl"), f.file("decision.md"), f.file("result.json")]) {
+    assert.doesNotMatch(read(path), /synthetic-first-read|synthetic-exception/);
+  }
+});
+
 test("6. Schema validation, placeholder/monologue rejection, secret screening & model-mismatch fail-closed are preserved on subscription fallback", async t => {
   // 6a. Placeholder output on attempt 1 is rejected and retried once; valid attempt 2 succeeds.
   let anthSubCount = 0;
@@ -587,7 +613,7 @@ test("6. Schema validation, placeholder/monologue rejection, secret screening & 
   });
   const rSecret = await fSecret.start();
   assert.equal(rSecret.status, "incomplete");
-  assert.match(rSecret.stopReason, /anthropic R1_BLIND: screen_rejected/);
+  assert.match(rSecret.stopReason, /anthropic R1_BLIND: screen_rejected \[serialized\/token\]/);
   assert.equal(fSecret.subCalls.length, 1);
   assert.ok(!read(fSecret.ledgerFile).includes(secret));
   for (const name of ["journal.jsonl", "decision.md", "result.json"]) {

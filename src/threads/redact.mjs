@@ -122,9 +122,25 @@ const ESC_SINGLE_SECRET_HEADER_TUPLE_RE = new RegExp(
   "gi",
 );
 
-const SECRET_RULES = [
+// One ordered table drives both scrubbing and detection. Family names are
+// fixed diagnostic codes and can recur without changing rule precedence.
+const SECRET_RULES = [];
+const SECRET_RULE_FAMILIES = new Set();
+
+function addRules(family, rules) {
+  SECRET_RULE_FAMILIES.add(family);
+  for (const [pattern, replacement] of rules) SECRET_RULES.push([pattern, replacement, family]);
+}
+
+export function isSecretRuleFamily(value) {
+  return SECRET_RULE_FAMILIES.has(value);
+}
+
+addRules("pem", [
   [/-----BEGIN [A-Z0-9 .#/_+-]+-----[\s\S]*?(?:-----END [A-Z0-9 .#/_+-]+-----|$)/g, "[REDACTED_PEM]"],
   [/---- BEGIN SSH2 [A-Z0-9 _-]+ ----[\s\S]*?(?:---- END SSH2 [A-Z0-9 _-]+ ----|$)/g, "[REDACTED_PEM]"],
+]);
+addRules("escaped_field", [
   // Depth-2 escaped JSON (`\\\"key\\\":\\\"val\\\"`) for all structured secret field keys
   [
     new RegExp(
@@ -148,6 +164,8 @@ const SECRET_RULES = [
     ),
     "$1\\'[REDACTED]\\'",
   ],
+]);
+addRules("header", [
   // JSON / escaped-JSON array of Set-Cookie / Cookie strings (`{"set-cookie": ["a=1; Path=/", "sid=sec; HttpOnly"]}`)
   [
     new RegExp(
@@ -287,6 +305,8 @@ const SECRET_RULES = [
     ),
     "$1: [REDACTED]",
   ],
+]);
+addRules("cli_flag", [
   // CLI secret flags (`--api-key val`, `--api-key=val`, `"--api-key=val"`, `["--api-key", "val"]`)
   [
     new RegExp(
@@ -312,6 +332,8 @@ const SECRET_RULES = [
       return q ? `${prefix}${q}[REDACTED]${q}` : `${prefix}[REDACTED]`;
     },
   ],
+]);
+addRules("header", [
   // Unquoted Authorization / Cookie key with quoted string value (`{Authorization: "..."}`, `{Cookie: "a=1; b=2"}`, `` const cookie = `sid=...`; ``)
   [
     new RegExp(
@@ -333,6 +355,8 @@ const SECRET_RULES = [
       return `${prefix}${q}[REDACTED]${q}`;
     },
   ],
+]);
+addRules("authorization", [
   // HTTP / YAML / curl / env / inline Authorization header across any scheme (`Authorization: DPoP ...`, `Authorization: Digest username = "alice", response = "..."`, `Authorization: raw-token`)
   [
     new RegExp(
@@ -345,6 +369,8 @@ const SECRET_RULES = [
       return `${kStrict || kLower}${sep}[REDACTED]`;
     },
   ],
+]);
+addRules("cookie", [
   // Raw HTTP header line Cookie / Set-Cookie (`Cookie: cart={"a":[1,2]}; sessionid=...`) — scrubs full header line to EOL
   [
     new RegExp(
@@ -361,6 +387,8 @@ const SECRET_RULES = [
     ),
     (_m, q, key) => `${q}${key}${q}: [REDACTED]`,
   ],
+]);
+addRules("cli_cookie", [
   // curl -b / --cookie inline cookie values (quoted, argv-array, `--cookie=...`, escaped, and unquoted; leaves cookie-jar filenames without `=` untouched)
   [
     new RegExp(
@@ -383,6 +411,8 @@ const SECRET_RULES = [
     ),
     "$1[REDACTED]",
   ],
+]);
+addRules("cli_auth", [
   // curl -u / --user / -U / --proxy-user / --auth inline & attached `user:password` CLI credentials (quoted with spaces/colons/POSIX `''`, `"--user=..."`, `"-ualice:pass"`, `-ualice:pass`, `-Uproxy:pass`, bundled `-sSu`, argv-array, escaped-quoted, unquoted, and empty-password PATs)
   [
     new RegExp(
@@ -433,15 +463,23 @@ const SECRET_RULES = [
     ),
     "$1$2[REDACTED]:$2",
   ],
+]);
+addRules("bearer", [
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/g, "Bearer [REDACTED]"],
+]);
+addRules("secret_reference", [
   [/"op:\/\/(?:\\.|[^"\\\r\n])+"|'op:\/\/(?:\\.|''|[^'\\\r\n])+'|\x60op:\/\/(?:\\.|[^\x60\\\r\n])+\x60/g, "[REDACTED_OP_REF]"],
   [/\bop:\/\/(?:[^\s"'`<>/]+(?: [^\s"'`<>/]+)*\/){1,3}[^\s"'`<>]+/g, "[REDACTED_OP_REF]"],
   [/\bop:\/\/[^\s"'`<>]+/g, "[REDACTED_OP_REF]"],
+]);
+addRules("url_credentials", [
   // Connection & service URLs across all RFC 3986 schemes (database/cache/broker/HTTP URIs and escaped slashes)
   [
     /([A-Za-z][A-Za-z0-9+.-]*:(?:\/\/|\\\/\\\/))(?!\[REDACTED_AUTH\]@)[^\s/@:"'\\\x60<>(),;\[\]{}]*:(?!\/\/|\\\/\\\/|\d+(?:[,;)\]}]|$)|\[REDACTED(?:_[A-Z0-9_]+)?\]@)[^\s/"'\\\x60<>]+@(?=[A-Za-z0-9[\]_.-])/g,
     "$1[REDACTED_AUTH]@",
   ],
+]);
+addRules("webhook_url", [
   // Capability & incoming-webhook URL paths (Slack services/workflows/triggers, Discord webhooks, Teams/Office365 webhook/webhookb2, Telegram bot tokens — normal `/` and escaped `\/`)
   [
     new RegExp(
@@ -471,6 +509,8 @@ const SECRET_RULES = [
     ),
     "$1[REDACTED_TOKEN]",
   ],
+]);
+addRules("query_parameter", [
   // URL query-string credential parameters (`?password=...`, `&api_key=...`, `&token=...`, `&sig=...`)
   [
     new RegExp(
@@ -479,6 +519,8 @@ const SECRET_RULES = [
     ),
     "$1[REDACTED]",
   ],
+]);
+addRules("token", [
   [/\b(?:sk-(?:ant-|proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{10,}|rk-(?:live|test)-[A-Za-z0-9_-]{10,})\b/g, "[REDACTED_SK]"],
   [/\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g, "[REDACTED_GH_TOKEN]"],
   [/\b(?:xoxe\.xox[bp]-[A-Za-z0-9_-]{8,}|xox[baprse]-[A-Za-z0-9_-]{10,}|xapp-[A-Za-z0-9_-]{10,})\b/g, "[REDACTED_SLACK_TOKEN]"],
@@ -486,6 +528,8 @@ const SECRET_RULES = [
   [/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED_GCP_KEY]"],
   [/\b(?:npm_[A-Za-z0-9]{12,}|ops_[A-Za-z0-9_-]{12,}|jev_[A-Za-z0-9_-]{12,}|ts_[A-Za-z0-9_-]{12,}|whsec_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9]{16,}|shpca_[A-Za-z0-9]{16,}|shpss_[A-Za-z0-9]{16,})\b/g, "[REDACTED_TOKEN]"],
   [/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]"],
+]);
+addRules("structured_field", [
   // Triple-quoted single-line and multiline structured secrets (`password = """..."""`, `secret: '''...'''`)
   [
     new RegExp(
@@ -561,6 +605,8 @@ const SECRET_RULES = [
     ),
     (_m, prefix, _indent, q) => (q ? `${prefix} ${q}[REDACTED]${q}` : `${prefix}[REDACTED]`),
   ],
+]);
+addRules("assignment", [
   // Standalone .env / INI / .properties lines with unquoted secret values (`PASSWORD=alpha;private_suffix`, `PASSPHRASE=correct horse,battery`)
   [
     new RegExp(
@@ -569,6 +615,8 @@ const SECRET_RULES = [
     ),
     "$1[REDACTED]",
   ],
+]);
+addRules("structured_field", [
   // Flow YAML mapping entries (`{passphrase: correct horse, user: bob}`, `{"passphrase": multi word, "user": "bob"}`)
   [
     new RegExp(
@@ -585,6 +633,8 @@ const SECRET_RULES = [
     ),
     (_m, prefix, kQuote) => `${prefix}${kQuote}[REDACTED]${kQuote}`,
   ],
+]);
+addRules("assignment", [
   // Unquoted YAML / shell / inline config assignments (`cookie` handled above so multi-cookie `;` chains never partially redact)
   [
     new RegExp(
@@ -614,7 +664,7 @@ const SECRET_RULES = [
     ),
     "$1:[REDACTED]",
   ],
-];
+]);
 
 const EMAIL_RE = /\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
 const JSON_STRING_LITERAL_SINGLE_LINE_RE = /(?:"""[\s\S]*?"""|"(?:\\.|[^"\\\r\n])*")/g;
@@ -682,32 +732,34 @@ export function redactThreadText(raw, { maxChars = 1200 } = {}) {
   return out;
 }
 
-function matchesDirectRules(s) {
-  for (const [pattern] of SECRET_RULES) {
-    pattern.lastIndex = 0;
-    if (pattern.test(s)) return true;
-  }
-  return false;
-}
-
-export function containsUnredactedSecret(raw, depth = 0) {
+export function unredactedSecretRule(raw, depth = 0) {
   const s = String(raw ?? "");
-  if (matchesDirectRules(s)) return true;
+  for (const [pattern, , family] of SECRET_RULES) {
+    pattern.lastIndex = 0;
+    if (pattern.test(s)) return family;
+  }
   if (depth < MAX_NESTED_JSON_DEPTH && s.includes("\\")) {
     for (const literalRe of [JSON_STRING_LITERAL_SINGLE_LINE_RE, JSON_STRING_LITERAL_MULTILINE_SYNC_RE]) {
       for (const m of s.matchAll(literalRe)) {
         const lit = m[0];
         if (lit.startsWith('"""') || !lit.includes("\\") || lit.length > 65_536) continue;
-        try {
-          const unescaped = JSON.parse(lit);
-          if (typeof unescaped === "string" && unescaped !== s && containsUnredactedSecret(unescaped, depth + 1)) {
-            return true;
-          }
-        } catch {
+        let unescaped;
+        try { unescaped = JSON.parse(lit); }
+        catch (error) {
           // Malformed escaped fragments are covered by the direct escaped-key rules in SECRET_RULES.
+          if (error instanceof SyntaxError) continue;
+          throw error;
+        }
+        if (typeof unescaped === "string" && unescaped !== s) {
+          const family = unredactedSecretRule(unescaped, depth + 1);
+          if (family !== null) return family;
         }
       }
     }
   }
-  return false;
+  return null;
+}
+
+export function containsUnredactedSecret(raw, depth = 0) {
+  return unredactedSecretRule(raw, depth) !== null;
 }

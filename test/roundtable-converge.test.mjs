@@ -22,6 +22,7 @@ import {
 import { budgetPlan, MAX_FACTS, MAX_POSITION, MAX_REGISTER, panelFor } from "../src/roundtable/converge-dispatch.mjs";
 import { acquireRunLock, hash, processStart, recoverLines } from "../src/roundtable/converge-state.mjs";
 import { maskSafeEnvVarRefs, screen } from "../src/roundtable/core.mjs";
+import { containsUnredactedSecret } from "../src/threads/redact.mjs";
 import { call as geminiCall, resolveGeminiThinkingConfig } from "../src/providers/gemini.mjs";
 
 const panel = ["openai", "anthropic", "gemini"];
@@ -213,6 +214,7 @@ test("R1 blind, seeded anonymous R2, SYNTH, 3 fresh ballots, PATCH and unanimous
   assert.equal(f.calls.length, 14);
   assert.equal(raw.length, 28);
   assert.equal(effective.length, 14);
+  assert.ok(effective.every(row => !("screenPass" in row || "screenRule" in row)));
   assert.equal(new Set(effective.map(r => r.reconcilesReservationId)).size, 14);
   assert.equal(readdirSync(f.dir).filter(n => n.startsWith("raw-")).length, 14);
   const cp = json(f.file("checkpoint.json"));
@@ -521,6 +523,80 @@ test("rejected panel output gets a safe reason and a distinct, bounded correctio
     const count = f.calls.length;
     assert.equal((await f.resume()).actualSpentUsd, result.actualSpentUsd);
     assert.equal(f.calls.length, count);
+  }
+});
+
+test("screened replies record only fixed pass and rule codes and halt before correction or voting", async t => {
+  const marker = "synthetic-withheld-value";
+  const field = { synthetic_private_password: marker };
+  for (const [value, pass, rule] of [
+    [field, "serialized", "structured_field"],
+    [JSON.stringify(field), "serialized", "escaped_field"],
+    // Only recursive JSON decoding reveals the space after Bearer.
+    [`"Bearer\\u0020${marker}"`, "serialized", "bearer"],
+    // This flag matches at the start of the decoded value, after the serialized pass.
+    [`--token ${marker}`, "string_value", "cli_flag"],
+  ]) {
+    assert.equal(containsUnredactedSecret(JSON.stringify({ risks: [value] })), pass === "serialized");
+    const f = fixture(t, call => {
+      const res = answer(call);
+      if (call.phase === "blind" && call.provider === "gemini") {
+        res.json.risks = [value];
+        res.meta = { stopReason: marker };
+      }
+      return res;
+    });
+    const result = await f.start();
+    const reason = `gemini R1_BLIND: screen_rejected [${pass}/${rule}] (output withheld, review the brief before retrying)`;
+    assert.equal(result.status, "incomplete");
+    assert.equal(result.stopReason, reason);
+    assert.deepEqual(result.ballots, []);
+    assert.equal(json(f.file("result.json")).stopReason, reason);
+    const decision = read(f.file("decision.md"));
+    assert.ok(decision.includes(reason));
+    assert.match(decision, /no vote recorded/);
+    const row = f.journal().find(e => e.entry?.outputIssue === "screen_rejected");
+    assert.equal(row.output, null);
+    assert.equal(row.entry.screenPass, pass);
+    assert.equal(row.entry.screenRule, rule);
+    assert.equal(row.entry.stopReason, undefined);
+    assert.equal(row.entry.invalidField, undefined);
+    assert.deepEqual(f.effective().find(e => e.attemptId === row.attemptId), row.entry);
+    assert.equal((await f.resume()).stopReason, reason);
+    assert.deepEqual(f.calls.map(c => c.phase), ["blind", "blind", "blind"]);
+    for (const path of [f.ledgerFile, ...readdirSync(f.dir).map(f.file)]) {
+      assert.doesNotMatch(read(path), /synthetic_private|synthetic-withheld|--token|Bearer/);
+    }
+  }
+});
+
+test("screen rejection replay accepts legacy rows and never renders unrecognized diagnostics", async t => {
+  const f = fixture(t, call => call.provider === "openai" ? ok({ password: "synthetic-value" }) : answer(call));
+  await f.start();
+  const [pin, ...events] = f.journal();
+  const checkpoint = json(f.file("checkpoint.json"));
+  for (const [fields, expected] of [
+    [{}, ""],
+    [{ screenPass: "untrusted-pass", screenRule: "token" }, ""],
+    [{ screenPass: "serialized", screenRule: "untrusted-rule" }, " [serialized/screen_error]"],
+  ]) {
+    // Rebuild a digest-valid synthetic journal as written by a different version.
+    let digest = checkpoint.evidenceHash;
+    const rows = events.map(({ digest: _old, ...event }) => {
+      if (event.entry?.outputIssue === "screen_rejected") {
+        const { screenPass, screenRule, ...legacy } = event.entry;
+        event.entry = { ...legacy, ...fields };
+      }
+      digest = hash([digest, event]);
+      return { ...event, digest };
+    });
+    writeFileSync(f.file("journal.jsonl"), [pin, ...rows].map(row => JSON.stringify(row)).join("\n") + "\n");
+    writeFileSync(f.file("checkpoint.json"), JSON.stringify({ ...checkpoint, journalDigest: digest }));
+    const result = await f.resume();
+    assert.equal(result.status, "incomplete");
+    assert.equal(result.stopReason, `openai R1_BLIND: screen_rejected${expected} (output withheld, review the brief before retrying)`);
+    assert.doesNotMatch(read(f.file("decision.md")), /untrusted/);
+    assert.equal(f.calls.length, 3);
   }
 });
 
