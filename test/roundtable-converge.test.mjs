@@ -487,6 +487,7 @@ test("Anthropic content refusal survives settlement and resume without quota rot
 
 test("rejected panel output gets a safe reason and a distinct, bounded correction only for that seat", async t => {
   const marker = "private-rejected-marker";
+  const valid = answer({ phase: "blind" }).json;
   for (const [issue, response, guidance] of [
     ["invalid_json", { text: marker + '{"x":1}' }, /double-quoted keys/],
     ["null_json", { text: "null" }, /never null/],
@@ -494,7 +495,12 @@ test("rejected panel output gets a safe reason and a distinct, bounded correctio
     ["output_too_large", { json: { rationale: marker.repeat(3500) } }, /Shorten the response/],
     ["truncated", { text: marker, meta: { stopReason: "MAX_TOKENS" } }, /cut off/],
     ["thinking_budget_exhausted", { errorCode: "thinking_budget_exhausted" }, /reserve enough tokens/],
-    ["schema_invalid", { json: { [marker]: true } }, /schema_invalid \(decisions\)/],
+    ["schema_invalid", { json: { [marker]: true } }, /schema_invalid \(decisions\) \[missing_field\].*Include every required field.*nonempty array/],
+    ["schema_invalid", { json: { ...valid, [marker]: marker } }, /schema_invalid \[extra_field\].*Remove fields/],
+    ["schema_invalid", { json: { ...valid, rationale: "  " } }, /rationale\) \[blank\].*Replace blank.*one meaningful plain string/],
+    ["schema_invalid", { json: { ...valid, risks: ["TODO"] } }, /risks\) \[placeholder_or_leak\].*Replace placeholders.*array of meaningful plain strings/],
+    ["schema_invalid", { json: { ...valid, decisions: marker } }, /decisions\) \[wrong_type\].*nonempty array of meaningful plain strings/],
+    ["schema_invalid", { json: { ...valid, decisions: [null] } }, /decisions\) \[wrong_item_type\].*every array item.*nonempty array/],
     ["phase_invalid", { json: { ...answer({ phase: "blind" }).json, decisions: [] } }, /nonempty lists/],
   ]) {
     let sent = 0;
@@ -524,6 +530,61 @@ test("rejected panel output gets a safe reason and a distinct, bounded correctio
     assert.equal((await f.resume()).actualSpentUsd, result.actualSpentUsd);
     assert.equal(f.calls.length, count);
   }
+});
+
+test("Gemini gets blind field guidance and reports the new failure after a targeted correction", async t => {
+  const marker = "private-schema-marker";
+  const f = fixture(t, c => {
+    if (c.phase !== "blind" || c.provider !== "gemini") return answer(c);
+    const invalid = c.payload.system.includes("Correction for")
+      ? { decisions: ["Keep the snapshot", { [marker]: marker }] } : { rationale: [marker] };
+    return { ...ok({ ...answer(c).json, ...invalid }), meta: { stopReason: marker } };
+  });
+  const r = await f.start();
+  assert.equal(r.status, "incomplete");
+  assert.equal(r.stopReason, "gemini exhausted attempts for R1_BLIND: schema_invalid (decisions) [wrong_item_type]");
+  assert.ok(read(f.file("decision.md")).includes(r.stopReason));
+  const [openai, anthropic, first, retry] = f.calls.map(c => c.payload.system);
+  assert.equal(openai, anthropic);
+  assert.match(openai, /with rationale and testable acceptance criteria\.$/);
+  assert.match(first, /decisions and acceptanceCriteria as nonempty arrays of meaningful plain strings/);
+  assert.match(first, /rationale as one meaningful plain string.*assumptions and risks.*\[\]/);
+  assert.match(retry, /Correction for schema_invalid \(rationale\) \[wrong_type\].*Return rationale as one meaningful plain string/);
+  const rejected = f.journal().filter(e => e.entry?.outputIssue === "schema_invalid");
+  assert.deepEqual(rejected.map(e => [e.entry.invalidField, e.entry.invalidReason, e.output]), [
+    ["rationale", "wrong_type", null], ["decisions", "wrong_item_type", null],
+  ]);
+  assert.equal((await f.resume()).stopReason, r.stopReason);
+  assert.equal(f.calls.length, 4);
+  assert.ok(!retry.includes(marker));
+  for (const path of [f.ledgerFile, ...readdirSync(f.dir).map(f.file)]) assert.ok(!read(path).includes(marker));
+});
+
+test("a pre-upgrade pin reproduces both Gemini hashes through an interrupted correction", async t => {
+  const f = fixture(t, c => c.phase === "blind" && c.provider === "gemini" && !c.payload.system.includes("Correction for")
+    ? ok({ ...answer(c).json, rationale: [] }) : answer(c));
+  await assert.rejects(f.start({ onReady() { throw new Error("stop at R0"); } }), /stop at R0/);
+  const evidence = json(f.file("evidence.json"));
+  delete evidence.fieldPrompts;
+  const evidenceHash = hash(evidence);
+  writeFileSync(f.file("evidence.json"), JSON.stringify(evidence));
+  writeFileSync(f.file("journal.jsonl"), JSON.stringify({ type: "R0_PIN", evidenceHash }) + "\n");
+  writeFileSync(f.file("checkpoint.json"), JSON.stringify({ ...json(f.file("checkpoint.json")), evidenceHash, journalDigest: evidenceHash }));
+  f.deps.afterDurableWrite = (type, events) => {
+    if (type === "RESERVATIONS_FSYNC" && events.some(e => e.slot.endsWith(":correct"))) throw new Error("stop at correction");
+  };
+  await assert.rejects(f.resume(), /stop at correction/);
+  const { attemptId, deadlineMs, ...payload } = f.calls.find(c => c.provider === "gemini").payload;
+  const system = f.calls.find(c => c.provider === "openai").payload.system;
+  const correction = system + "\nCorrection for schema_invalid (rationale): Match every required field and type exactly. Omit extra fields, placeholders and commentary.";
+  const { inputs } = json(f.file("checkpoint.json"));
+  assert.equal(inputs["R1_BLIND:gemini"], hash({ ...payload, system }));
+  assert.equal(inputs["R1_BLIND:gemini:correct"], hash({ ...payload, system: correction }));
+  f.deps.afterDurableWrite = undefined;
+  f.advance(700_000);
+  assert.equal((await f.resume({ reconcileAmbiguous: true })).status, "consensus");
+  assert.equal(f.calls[3].payload.system, correction);
+  assert.deepEqual(json(f.file("evidence.json")), evidence);
 });
 
 test("screened replies record only fixed pass and rule codes and halt before correction or voting", async t => {
@@ -570,28 +631,50 @@ test("screened replies record only fixed pass and rule codes and halt before cor
   }
 });
 
+// Rebuild a digest-valid synthetic journal as written by a different version.
+function rewriteJournal(f, edit) {
+  const [pin, ...events] = f.journal();
+  const checkpoint = json(f.file("checkpoint.json"));
+  let digest = checkpoint.evidenceHash;
+  const rows = events.map(({ digest: _old, ...event }) => {
+    edit(event);
+    digest = hash([digest, event]);
+    return { ...event, digest };
+  });
+  writeFileSync(f.file("journal.jsonl"), [pin, ...rows].map(row => JSON.stringify(row)).join("\n") + "\n");
+  writeFileSync(f.file("checkpoint.json"), JSON.stringify({ ...checkpoint, journalDigest: digest }));
+}
+
+test("schema replay renders only schema fields and recognized string codes", async t => {
+  const f = fixture(t, c => c.provider === "openai" ? ok({}) : answer(c));
+  await f.start();
+  for (const fields of [
+    { invalidField: "untrusted-field", invalidReason: "untrusted-reason" },
+    { invalidField: ["decisions"], invalidReason: ["missing_field"] },
+    { invalidField: "__proto__", invalidReason: "constructor" },
+  ]) {
+    rewriteJournal(f, e => {
+      if (e.entry?.outputIssue === "schema_invalid") Object.assign(e.entry, fields);
+    });
+    assert.equal((await f.resume()).stopReason, "openai exhausted attempts for R1_BLIND: schema_invalid");
+    assert.equal(f.calls.length, 4);
+  }
+});
+
 test("screen rejection replay accepts legacy rows and never renders unrecognized diagnostics", async t => {
   const f = fixture(t, call => call.provider === "openai" ? ok({ password: "synthetic-value" }) : answer(call));
   await f.start();
-  const [pin, ...events] = f.journal();
-  const checkpoint = json(f.file("checkpoint.json"));
   for (const [fields, expected] of [
     [{}, ""],
     [{ screenPass: "untrusted-pass", screenRule: "token" }, ""],
     [{ screenPass: "serialized", screenRule: "untrusted-rule" }, " [serialized/screen_error]"],
   ]) {
-    // Rebuild a digest-valid synthetic journal as written by a different version.
-    let digest = checkpoint.evidenceHash;
-    const rows = events.map(({ digest: _old, ...event }) => {
+    rewriteJournal(f, event => {
       if (event.entry?.outputIssue === "screen_rejected") {
         const { screenPass, screenRule, ...legacy } = event.entry;
         event.entry = { ...legacy, ...fields };
       }
-      digest = hash([digest, event]);
-      return { ...event, digest };
     });
-    writeFileSync(f.file("journal.jsonl"), [pin, ...rows].map(row => JSON.stringify(row)).join("\n") + "\n");
-    writeFileSync(f.file("checkpoint.json"), JSON.stringify({ ...checkpoint, journalDigest: digest }));
     const result = await f.resume();
     assert.equal(result.status, "incomplete");
     assert.equal(result.stopReason, `openai R1_BLIND: screen_rejected${expected} (output withheld, review the brief before retrying)`);
@@ -629,7 +712,7 @@ test("quota rotation retains the correction without retrying accepted peers or r
   });
   const r = await f.start();
   assert.equal(r.status, "incomplete");
-  assert.equal(r.stopReason, "gemini exhausted attempts for R1_BLIND: schema_invalid (risks)");
+  assert.equal(r.stopReason, "gemini exhausted attempts for R1_BLIND: schema_invalid (risks) [wrong_type]");
   const attempts = f.calls.filter(c => c.provider === "gemini");
   assert.equal(attempts.length, 3);
   assert.match(attempts[1].payload.system, /Correction for invalid_json/);

@@ -51,26 +51,44 @@ export function isPlaceholderOrLeak(value) {
 
 // Validate the same closed subset of JSON Schema supplied to all three
 // adapters. The provider's structured-output guarantee is not a trust boundary.
-function matches(schema, value, opts = {}) {
-  const { strictPlaceholders = true } = opts;
-  if (schema.anyOf) return schema.anyOf.some(s => matches(s, value, opts));
-  if (schema.type === "string") {
-    if (typeof value !== "string" || value.trim().length === 0) return false;
-    if (schema.enum) return schema.enum.includes(value);
-    return strictPlaceholders ? !isPlaceholderOrLeak(value) : true;
+function schemaIssue(schema, value, opts = {}) {
+  if (schema.anyOf) {
+    const issues = schema.anyOf.map(s => schemaIssue(s, value, opts));
+    if (issues.includes(null)) return null;
+    return issues.every(i => i.invalidReason === issues[0].invalidReason) ? issues[0] : { invalidReason: "invalid_variant" };
   }
-  if (schema.type === "array") return Array.isArray(value) && value.every(v => matches(schema.items, v, opts));
-  return value !== null && typeof value === "object" && !Array.isArray(value) &&
-    Object.keys(value).length === schema.required.length &&
-    schema.required.every(k => Object.hasOwn(value, k) && matches(schema.properties[k], value[k], opts));
+  if (schema.type === "string") {
+    if (typeof value !== "string") return { invalidReason: "wrong_type" };
+    if (!value.trim()) return { invalidReason: "blank" };
+    if (schema.enum) return schema.enum.includes(value) ? null : { invalidReason: "invalid_choice" };
+    return opts.strictPlaceholders !== false && isPlaceholderOrLeak(value) ? { invalidReason: "placeholder_or_leak" } : null;
+  }
+  if (schema.type === "array") {
+    if (!Array.isArray(value)) return { invalidReason: "wrong_type" };
+    for (const item of value) {
+      const issue = schemaIssue(schema.items, item, opts);
+      if (issue?.invalidReason === "wrong_type" && !issue.invalidField) return { invalidReason: "wrong_item_type" };
+      if (issue) return issue;
+    }
+    return null;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { invalidReason: "wrong_type" };
+  // Report only the outermost schema-owned field, never a path or index.
+  for (const field of schema.required) {
+    if (!Object.hasOwn(value, field)) return { invalidField: field, invalidReason: "missing_field" };
+    const issue = schemaIssue(schema.properties[field], value[field], opts);
+    if (issue) return { ...issue, invalidField: field };
+  }
+  return Object.keys(value).length === schema.required.length ? null : { invalidReason: "extra_field" };
 }
 
-// Only schema-owned field names can reach a diagnostic or retry prompt.
+function matches(schema, value, opts) {
+  return !schemaIssue(schema, value, opts);
+}
+
 function validationIssue(schema, value) {
-  if (typeof value !== "object" || Array.isArray(value)) return { outputIssue: "schema_invalid" };
-  const field = schema.required.find(k => !Object.hasOwn(value, k) || !matches(schema.properties[k], value[k]));
-  if (field) return { outputIssue: "schema_invalid", invalidField: field };
-  if (!matches(schema, value)) return { outputIssue: "schema_invalid" };
+  const issue = schemaIssue(schema, value);
+  if (issue) return { outputIssue: "schema_invalid", ...issue };
   if (schema === ballot && bytes(value) > MAX_REGISTER) return { outputIssue: "phase_too_large" };
   return { outputIssue: "phase_invalid" };
 }
@@ -115,6 +133,8 @@ function pin({ brief, question = null, repo, base = "main", files = [], maxRound
   }
   return {
     protocol: PROTOCOL, maxRounds, panel, source, briefHash: hash(text), facts,
+    // Both initial and corrective prompts are hashed. Never upgrade a pinned run.
+    fieldPrompts: true,
     ...(seatModels ? { seatModels } : {}),
   };
 }
@@ -308,7 +328,11 @@ async function proposals(ctx) {
   const { state } = ctx;
   const { shuffle, runId } = state.checkpoint;
   const blindTask = "Propose concrete decisions independently, with rationale and testable acceptance criteria.";
-  const independent = providers.map(p => prompt(ctx, p, blind, blindTask));
+  const geminiTask = blindTask + " Return decisions and acceptanceCriteria as nonempty arrays of meaningful plain strings. " +
+    "Return rationale as one meaningful plain string. Include assumptions and risks as arrays of plain strings, using [] when empty. " +
+    "Never substitute a scalar for an array, use objects as items, or include placeholders.";
+  const independent = providers.map(p => prompt(ctx, p, blind,
+    p === "gemini" && ctx.evidence.fieldPrompts === true ? geminiTask : blindTask));
   const answers = await dispatch(ctx, "R1_BLIND", independent, validateBlind, {
     onOversize(job, output) {
       if (!validateBlind(output, { checkSize: false })) return null;

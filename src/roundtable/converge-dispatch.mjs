@@ -248,6 +248,27 @@ const corrections = {
   unknown_output: "Return a concise, complete JSON object matching the schema.",
 };
 
+const schemaHints = {
+  missing_field: "Include every required field.",
+  wrong_type: "Use the required JSON type.",
+  wrong_item_type: "Check the type of every array item.",
+  blank: "Replace blank or whitespace-only strings with meaningful text.",
+  placeholder_or_leak: "Replace placeholders or draft reasoning with final content.",
+  invalid_choice: "Use an allowed choice exactly.",
+  invalid_variant: "Match one complete item schema.",
+  extra_field: "Remove fields outside the schema.",
+};
+
+function expectedShape(field, schema) {
+  if (!field) return "Return one JSON object with exactly the required fields.";
+  const spec = schema.properties[field];
+  if (spec.enum) return `Return ${field} as one of ${spec.enum.join(" or ")}.`;
+  if (spec.type === "string") return `Return ${field} as one meaningful plain string.`;
+  if (spec.items.type !== "string") return `Return ${field} as an array of objects matching the item schema.`;
+  const nonempty = ["decisions", "acceptanceCriteria", "revisions"].includes(field);
+  return `Return ${field} as ${nonempty ? "a nonempty" : "an"} array of meaningful plain strings.`;
+}
+
 // Apply the same allowlist before settlement and when rendering a replay.
 // Older screen_rejected entries have neither field.
 function screenDetails({ screenPass, screenRule }) {
@@ -298,26 +319,32 @@ function commitResponse(state, job, entry, res) {
       output = parsed.output;
     } else {
       Object.assign(entry, job.validationIssue(job.payload.schema, parsed.output));
+      if (entry.outputIssue === "schema_invalid") delete entry.stopReason;
     }
   }
   state.settle(state.record("RESPONSE_COMMITTED", entry.attemptId, { entry, output }));
 }
 
-function issueFor(job, response) {
-  const { outputIssue, invalidField } = response.entry;
+function issueFor(job, response, fieldPrompts = true) {
+  const { outputIssue, invalidField, invalidReason } = response.entry;
   if (outputIssue === "screen_rejected") {
     const details = screenDetails(response.entry);
     const reason = details ? ` [${details.screenPass}/${details.screenRule}]` : "";
     throw new Halt("incomplete", `${job.provider} ${job.phase}: screen_rejected${reason} (output withheld, review the brief before retrying)`);
   }
   // Older journals stored only null. Do not infer a cause from end_turn.
-  const code = Object.hasOwn(corrections, outputIssue) ? outputIssue : "unknown_output";
-  const label = job.payload.schema.required.includes(invalidField) ? `${code} (${invalidField})` : code;
+  const code = typeof outputIssue === "string" && Object.hasOwn(corrections, outputIssue) ? outputIssue : "unknown_output";
+  const { schema } = job.payload;
+  const field = schema.required.includes(invalidField) ? invalidField : null;
+  const label = field ? `${code} (${field})` : code;
+  if (fieldPrompts && code === "schema_invalid" && typeof invalidReason === "string" && Object.hasOwn(schemaHints, invalidReason)) {
+    return { label: `${label} [${invalidReason}]`, hint: `${schemaHints[invalidReason]} ${expectedShape(field, schema)}` };
+  }
   return { label, hint: corrections[code] };
 }
 
 function correctionJob(ctx, job, prompt, rejected) {
-  const { label, hint } = issueFor(job, rejected);
+  const { label, hint } = issueFor(job, rejected, ctx.evidence.fieldPrompts === true);
   const system = `${prompt.system}\nCorrection for ${label}: ${hint}`;
   return makeJob(ctx, job.phase, { ...prompt, system }, `${job.slot}:correct`);
 }
