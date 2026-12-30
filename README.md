@@ -97,6 +97,7 @@ oracle show <id>                                   # read a brief and mark it re
 oracle rate <id> useful|noise                      # record usefulness for monthly reports
 
 # Multi-provider roundtables
+oracle roundtable --repo . --file src/state.mjs --dry-run --json
 oracle roundtable converge --brief plan.md --max-usd 5 --dry-run --json
 
 # Keys & local setup

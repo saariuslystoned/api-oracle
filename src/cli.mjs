@@ -91,11 +91,12 @@ const HELP = `oracle — route delegated work across OpenAI / Anthropic / Gemini
                                          not re-propose it
   oracle fix ...                         RETIRED 2026-12-17 (decisions/2026-10-29-spend-lanes-lock.md): exits 2 with
                                          no side effects; so do oracle guards watch and oracle guards list --prs
-  oracle roundtable --repo <path|owner/name> --file <relpath>... [--base main] [--q "<question>"] [--providers openai,anthropic,gemini] [--timeout-ms <ms>] [--max-tokens <n>] [--seat-model <provider>=<model>]... [--no-github] [--dry-run] [--json]
+  oracle roundtable --repo <path|owner/name> --file <relpath>... [--base main] [--q "<question>"] [--providers openai,anthropic,gemini] [--timeout-ms <ms>] [--max-tokens <n>] [--seat-model <provider>=<model>]... [--no-github] [--no-sub-fallback] [--dry-run] [--json]
                                          3-provider state-machine & invariant audit against fresh origin/<base> files.
                                          Default seats are locked to gpt-6.3-astra / claude-fable-5-2 / gemini-4-carbon;
                                          --seat-model is explicit opt-in (allowlisted, no aliases/deprecated IDs) and
-                                         every header/JSON/brief/ledger row prints the resolved seats.
+                                         every header/JSON/brief/ledger row prints the resolved seats; closed, unkeyed,
+                                         or quota-refused seats fall back to same-model subscriptions unless --no-sub-fallback.
   oracle roundtable converge --brief <path|-> --max-usd <n> [--question <text>] [--repo <path|owner/name> --file <relpath>...] [--base main] [--max-rounds 4] [--seat-model <provider>=<model>]... [--no-sub-fallback] [--dry-run] [--json]
                                          3–5 rounds; offline --dry-run prints projected worst-case and recommended --max-usd;
                                          expiring API credits first with automatic same-model subscription fallback per depleted seat unless --no-sub-fallback
@@ -680,6 +681,7 @@ export async function main(argv) {
         timeoutMs,
         maxTokens,
         includeGithub: !o["no-github"],
+        subFallback: !Boolean(o["no-sub-fallback"]),
         dryRun: Boolean(o["dry-run"]),
         log: (m) => { if (!o.json) console.log(m); },
       });
@@ -689,11 +691,17 @@ export async function main(argv) {
       }
       if (r.dryRun) {
         const tokNote = r.inputBudget ? ` · ~${r.inputBudget.estimatedTotalTokens} est tok` : "";
-        console.log(`roundtable dry-run · ${r.ghRepo ?? r.repo} @ origin/${r.base} (${r.baseSha.slice(0, 7)}) · ${r.files.length} file(s)${tokNote} · seats ${r.seatRoster} ${r.seats.map((s) => `${s.provider}=${s.model}${s.source === "override" ? "*" : ""}`).join(" ")} · planned ${r.planned.map((p) => `${p.provider}/${p.model}`).join(", ") || "none"}${r.skippedProviders.length ? ` · skipped ${r.skippedProviders.map((s) => `${s.provider}:${s.reason}`).join("; ")}` : ""}`);
+        const plannedLabel = r.planned
+          .map((p) => `${p.provider}/${p.model}${p.payer === "subscription" ? `[sub:${p.transport}]` : ""}`)
+          .join(", ") || "none";
+        console.log(`roundtable dry-run · ${r.ghRepo ?? r.repo} @ origin/${r.base} (${r.baseSha.slice(0, 7)}) · ${r.files.length} file(s)${tokNote} · seats ${r.seatRoster} ${r.seats.map((s) => `${s.provider}=${s.model}${s.source === "override" ? "*" : ""}`).join(" ")} · planned ${plannedLabel}${r.skippedProviders.length ? ` · skipped ${r.skippedProviders.map((s) => `${s.provider}:${s.reason}`).join("; ")}` : ""}`);
         if (r.inputBudget?.exceedsWarning) console.log(r.inputBudget.warning);
         return r.ok ? 0 : 1;
       }
-      console.log(`${r.ok ? "✓" : "✗"} roundtable ${r.runId} $${r.synthesis.totalCostUsd.toFixed(4)} ${r.synthesis.verdict}\n  ${r.brief.dir}/brief.md`);
+      const subNote = r.subFallbackSeats?.length
+        ? ` · sub ${r.subFallbackSeats.map((s) => `${s.provider}=${s.transport}`).join(", ")}`
+        : "";
+      console.log(`${r.ok ? "✓" : "✗"} roundtable ${r.runId} $${r.synthesis.totalCostUsd.toFixed(4)} ${r.synthesis.verdict}${subNote}\n  ${r.brief.dir}/brief.md`);
       return r.ok ? 0 : 1;
     }
     case "distill": {

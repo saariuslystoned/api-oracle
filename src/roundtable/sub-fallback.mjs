@@ -66,6 +66,111 @@ const PARENT_TIMEOUT_GRACE_MS = 2_000;
 const KILL_GRACE_MS = 500;
 const IS_POSIX = process.platform !== "win32";
 export const SUB_FALLBACK_WORKER_PATH = fileURLToPath(new URL("./sub-fallback-worker.mjs", import.meta.url));
+export const SUB_FALLBACK_REFUSAL_REASONS = Object.freeze([
+  "refusal",
+  "SAFETY",
+  "BLOCKLIST",
+  "PROHIBITED_CONTENT",
+  "RECITATION",
+]);
+
+export function isSubFallbackRefusal(res) {
+  return Boolean(res?.refusal || SUB_FALLBACK_REFUSAL_REASONS.includes(res?.meta?.stopReason));
+}
+
+export function subFallbackDiagnosticCode(value, screenFn = null) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  if (!screenFn) return value.trim();
+  try { return screenFn(value); } catch { return null; }
+}
+
+export function formatSubFallbackUnavailable(provider, spec = null, { resumeRunId = null, screenFn = null } = {}) {
+  const base = `${provider} subscription fallback unavailable`;
+  const bin = typeof spec?.bin === "string" && spec.bin.trim() ? spec.bin.trim() : null;
+  const safeRunId = typeof resumeRunId === "string" && resumeRunId.trim() ? resumeRunId.trim() : null;
+  const action = safeRunId
+    ? `repair install/auth and run 'oracle roundtable converge --resume ${safeRunId}', or pass '--no-sub-fallback'`
+    : `repair install/auth or pass '--no-sub-fallback'`;
+  const detail = bin
+    ? `${base} (requires '${bin}' CLI with active subscription login; ${action})`
+    : `${base} (${action})`;
+  if (!screenFn) return detail;
+  try { return screenFn(detail); } catch { return base; }
+}
+
+export function formatSubFallbackFailed(provider, phase, entry = null, { freshCommand = null, screenFn = null } = {}) {
+  const base = `${provider} subscription fallback failed`;
+  const cause = subFallbackDiagnosticCode(entry?.errorCode, screenFn)
+    ?? subFallbackDiagnosticCode(entry?.stopReason, screenFn)
+    ?? "harness_error";
+  const transport = subFallbackDiagnosticCode(entry?.transport, screenFn);
+  const via = transport ? ` via ${transport}` : "";
+  const retryHint = freshCommand
+    ? `, then start a fresh '${freshCommand}' run or pass '--no-sub-fallback'`
+    : ", or pass '--no-sub-fallback'";
+  const where = phase ? ` during ${phase}` : "";
+  const detail = `${base}${where} (${cause}${via}; check subscription CLI rate limits/health or restore ${provider} API credits${retryHint})`;
+  if (!screenFn) return detail;
+  try { return screenFn(detail); } catch { return base; }
+}
+
+export async function executeSubFallback({
+  provider,
+  model,
+  phase = "audit",
+  payload,
+  spec = null,
+  cfg = null,
+  timeoutMs = 300_000,
+  attemptId = null,
+  onSpawn,
+  hasSpawned = null,
+  deps = {},
+} = {}) {
+  const resolvedSpec = spec ?? subFallbackSpec(provider, model, cfg);
+  let spawned = false;
+  const trackSpawn = (pid) => {
+    spawned = true;
+    return onSpawn?.(pid);
+  };
+  let res;
+  try {
+    if (deps?.subFallbackFn) {
+      const cleanEnv = subFallbackEnv(deps.env);
+      res = await deps.subFallbackFn({
+        provider,
+        model,
+        phase,
+        payload,
+        spec: resolvedSpec,
+        env: cleanEnv,
+        timeoutMs,
+        attemptId,
+        onSpawn: trackSpawn,
+      });
+    } else {
+      res = await callSubFallbackChild(resolvedSpec, payload, {
+        timeoutMs,
+        env: deps?.env,
+        spawnFn: deps?.subSpawnFn,
+        authFn: deps?.subAuthFn,
+        onSpawn: trackSpawn,
+      });
+    }
+  } catch (e) {
+    const alreadySpawned = hasSpawned ? Boolean(hasSpawned()) : spawned;
+    res = !alreadySpawned
+      ? { ok: false, unavailable: true, errorCode: e?.code || "spawn_error", error: e?.message || "spawn error" }
+      : { ok: false, errorCode: e?.code || "sub_fallback_error", error: e?.message || "subscription fallback error" };
+  }
+  return {
+    spec: resolvedSpec,
+    res,
+    refused: isSubFallbackRefusal(res),
+    subAuth: sanitizeSubAuthLabel(res?.subAuth),
+    spawnCallbackError: res?.spawnCallbackError ?? null,
+  };
+}
 
 function isSafeIsolatedCwd(dir) {
   if (typeof dir !== "string" || !dir) return false;
