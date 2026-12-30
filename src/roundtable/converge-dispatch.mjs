@@ -10,7 +10,13 @@ import {
   roundtableCost, roundtableProfile, screen, ScreenRejection,
 } from "./core.mjs";
 import { hash, processStart } from "./converge-state.mjs";
-import { callSubFallbackChild, sanitizeSubAuthLabel, subFallbackEnv, subFallbackSpec } from "./sub-fallback.mjs";
+import {
+  executeSubFallback,
+  formatSubFallbackFailed,
+  formatSubFallbackUnavailable,
+  subFallbackDiagnosticCode,
+  subFallbackSpec,
+} from "./sub-fallback.mjs";
 
 export const MAX_REGISTER = 12 * 1024;
 export const MAX_POSITION = 20 * 1024;
@@ -356,8 +362,7 @@ function attemptsExhausted(job, response) {
 }
 
 function diagnosticCode(value) {
-  if (typeof value !== "string" || !value.trim()) return null;
-  try { return screen(value); } catch { return null; }
+  return subFallbackDiagnosticCode(value, screen);
 }
 
 function usageFor(res) {
@@ -375,26 +380,11 @@ function subFallbackEnabled(ctx) {
 }
 
 function subFallbackUnavailableMessage(provider, spec, runId) {
-  const base = `${provider} subscription fallback unavailable`;
-  const bin = typeof spec?.bin === "string" && spec.bin.trim() ? spec.bin.trim() : null;
-  const safeRunId = typeof runId === "string" && runId.trim() ? runId.trim() : null;
-  const detail = bin && safeRunId
-    ? `${base} (requires '${bin}' CLI with active subscription login; repair install/auth and run 'oracle roundtable converge --resume ${safeRunId}', or pass '--no-sub-fallback')`
-    : safeRunId
-      ? `${base} (repair install/auth and run 'oracle roundtable converge --resume ${safeRunId}', or pass '--no-sub-fallback')`
-      : base;
-  try { return screen(detail); } catch { return base; }
+  return formatSubFallbackUnavailable(provider, spec, { resumeRunId: runId, screenFn: screen });
 }
 
 function subFallbackFailedMessage(provider, phase, entry) {
-  const base = `${provider} subscription fallback failed`;
-  const cause = diagnosticCode(entry?.errorCode)
-    ?? diagnosticCode(entry?.stopReason)
-    ?? "harness_error";
-  const transport = diagnosticCode(entry?.transport);
-  const via = transport ? ` via ${transport}` : "";
-  const detail = `${base} during ${phase} (${cause}${via}; check subscription CLI rate limits/health or restore ${provider} API credits, then start a fresh 'oracle roundtable converge' run or pass '--no-sub-fallback')`;
-  try { return screen(detail); } catch { return base; }
+  return formatSubFallbackFailed(provider, phase, entry, { freshCommand: "oracle roundtable converge", screenFn: screen });
 }
 
 function readClosuresSafe({ deps }) {
@@ -529,10 +519,10 @@ function closeProviderForQuota(ctx, provider) {
   if (!subFallbackEnabled(ctx)) throw new Halt("incomplete", `${provider} quota refusal`);
 }
 
-async function attemptSubFallback({ state, deps }, job) {
+async function attemptSubFallback({ state, cfg, deps }, job) {
   const { phase, provider, member, payload, intent, subSpec } = job;
   const { attemptId, reservationId } = intent;
-  let res, spawnFailure;
+  let spawnFailure;
   const recordSpawn = (childPid) => {
     try {
       const childStartedAt = (deps.processStart ?? processStart)(childPid);
@@ -540,52 +530,33 @@ async function attemptSubFallback({ state, deps }, job) {
       state.record("WORKER_SPAWNED", attemptId, { childPid, childStartedAt });
     } catch (e) { spawnFailure = e; throw e; }
   };
-  try {
-    if (deps.subFallbackFn) {
-      const cleanEnv = subFallbackEnv(deps.env);
-      res = await deps.subFallbackFn({
-        provider,
-        model: member.model,
-        phase,
-        payload,
-        spec: subSpec,
-        env: cleanEnv,
-        timeoutMs: member.timeoutMs,
-        attemptId,
-        onSpawn: recordSpawn,
-      });
-      if (res && !res.unavailable && !state.attempts.get(attemptId).spawn) {
-        state.record("WORKER_SPAWNED", attemptId, { childPid: 0, childStartedAt: "sub-fallback-hook" });
-      }
-    } else {
-      res = await callSubFallbackChild(subSpec, payload, {
-        timeoutMs: member.timeoutMs,
-        env: deps.env,
-        spawnFn: deps.subSpawnFn,
-        authFn: deps.subAuthFn,
-        onSpawn: recordSpawn,
-      });
-      if (res?.spawnCallbackError) spawnFailure ??= res.spawnCallbackError;
-    }
-  } catch (e) {
-    if (!state.attempts.get(attemptId).spawn) {
-      res = { ok: false, unavailable: true, errorCode: e?.code || "spawn_error" };
-    } else {
-      res = { ok: false, errorCode: e?.code || "sub_fallback_error" };
-    }
+  const { res, refused, subAuth, spawnCallbackError } = await executeSubFallback({
+    provider,
+    model: member.model,
+    phase,
+    payload,
+    spec: subSpec,
+    cfg,
+    timeoutMs: member.timeoutMs,
+    attemptId,
+    onSpawn: recordSpawn,
+    hasSpawned: () => Boolean(state.attempts.get(attemptId).spawn),
+    deps,
+  });
+  if (deps.subFallbackFn && res && !res.unavailable && !state.attempts.get(attemptId).spawn) {
+    state.record("WORKER_SPAWNED", attemptId, { childPid: 0, childStartedAt: "sub-fallback-hook" });
   }
+  if (spawnCallbackError) spawnFailure ??= spawnCallbackError;
   if (!state.attempts.get(attemptId).spawn) {
     state.cancelUnspawned(intent);
     throw new Halt("incomplete", subFallbackUnavailableMessage(provider, subSpec, state.checkpoint.runId));
   }
   if (spawnFailure) throw spawnFailure;
-  const refused = Boolean(res?.refusal || ["refusal", "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "RECITATION"].includes(res?.meta?.stopReason));
   const ok = Boolean(res?.ok && !refused && !res?.timeout);
   const subFallbackError = !ok && !refused;
   const usage = usageFor(res ?? {}) ?? { input: 0, cachedInput: 0, output: 0, cacheWrite: 0, cacheWrite5m: 0 };
   const stopReason = diagnosticCode(res?.meta?.stopReason);
   const errorCode = diagnosticCode(res?.errorCode);
-  const subAuth = sanitizeSubAuthLabel(res?.subAuth);
   const entry = {
     at: new Date(state.now()).toISOString(), lane: "roundtable", roundtableId: state.checkpoint.runId,
     id: attemptId, attemptId, phase, provider, model: member.model, payer: "subscription",

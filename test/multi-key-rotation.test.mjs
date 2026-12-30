@@ -612,6 +612,7 @@ test("P2: roundtable rotates to OPENAI_API_KEY_B on primary 429 without closing,
       files: ["src/checkout.ts"],
       question: "q",
       providers: ["openai"],
+      subFallback: false,
       cfg,
       deps: {
         readLedger: () => ledger,
@@ -807,6 +808,7 @@ test("P2-1: roundtable refuses backup dispatch when OpenAI closes mid-flight", a
       files: ["src/checkout.ts"],
       question: "q",
       providers: ["openai"],
+      subFallback: false,
       cfg,
       deps: {
         readLedger: () => ledger,
@@ -1165,6 +1167,7 @@ test("F1: roundtable fails closed when readClosures throws before backup dispatc
       files: ["src/checkout.ts"],
       question: "q",
       providers: ["openai"],
+      subFallback: false,
       cfg,
       deps: {
         readLedger: () => ledger,

@@ -231,7 +231,7 @@ test("runRoundtable honors closures, Gemini monthly cap + reserve, closes quota-
       newId: () => "20261125-100100-rt02",
     };
 
-    const dry = await runRoundtable({ repo: root, files: ["a.ts"], providers: ["openai", "anthropic", "gemini", "gemini"], dryRun: true, cfg, deps: baseDeps });
+    const dry = await runRoundtable({ repo: root, files: ["a.ts"], providers: ["openai", "anthropic", "gemini", "gemini"], subFallback: false, dryRun: true, cfg, deps: baseDeps });
     assert.equal(dry.dryRun, true);
     assert.deepEqual(dry.planned.map((p) => p.provider), ["openai"]);
     assert.equal(dry.skippedProviders.length, 2); // anthropic + deduplicated gemini (counted once!)
@@ -239,6 +239,7 @@ test("runRoundtable honors closures, Gemini monthly cap + reserve, closes quota-
     const live = await runRoundtable({
       repo: root,
       files: ["a.ts"],
+      subFallback: false,
       cfg,
       deps: {
         ...baseDeps,
@@ -470,6 +471,7 @@ test("roundtable rechecks fresh providerOpen before adjudication when audit spen
       ghRepo: "example-org/demo",
       providers: ["gemini", "openai"],
       files: ["src/state.ts"],
+      subFallback: false,
       cfg,
       deps: {
         now: () => now,
@@ -1002,6 +1004,7 @@ test("roundtable closes Anthropic on HTTP 400 API usage limit without aborting p
         files: ["src/a.ts"],
         providers: ["openai", "anthropic"],
         includeGithub: false,
+        subFallback: false,
         cfg,
         deps: {
           now: () => new Date("2026-11-10T12:00:00Z"),

@@ -15,7 +15,8 @@ import { resolveKey } from "../keys.mjs";
 import { writeBrief } from "../brief.mjs";
 import { keySlotsForProvider, nextRenewal, resolveFirstProviderKey, tryReadAdmission, tryResolveBackupKey } from "../run.mjs";
 
-import { ROUNDTABLE_PROVIDERS, callWorkerChild, collectFreshRemoteFiles, mainCheckoutFor, resolveRoundtableSeats, resolveRoundtableTimeoutMs, resolveTargetRepo, roundtableCost, roundtableProfile, seatSummary } from "./core.mjs";
+import { ROUNDTABLE_PROVIDERS, callWorkerChild, collectFreshRemoteFiles, mainCheckoutFor, resolveRoundtableSeats, resolveRoundtableTimeoutMs, resolveTargetRepo, roundtableCost, roundtableProfile, screen, seatSummary } from "./core.mjs";
+import { executeSubFallback, formatSubFallbackFailed, formatSubFallbackUnavailable, subFallbackDiagnosticCode, subFallbackSpec } from "./sub-fallback.mjs";
 export { CANONICAL_ROUNDTABLE_SEATS, ROUNDTABLE_PROVIDERS, WORKER_SETTLEMENT_GRACE_MS, collectFreshRemoteFiles, normalizeRepoRelativePath, parseSeatModelOverrides, resolveRoundtableSeats, resolveRoundtableTimeoutMs } from "./core.mjs";
 export const DEFAULT_ROUNDTABLE_MAX_TOKENS = 65_536;
 export const MAX_ROUNDTABLE_MAX_TOKENS = 128_000;
@@ -257,7 +258,27 @@ export function buildAdjudicationPrompt({ ghRepo, base, baseSha, rawFindings = [
   return { system, user, schema: ADJUDICATION_SCHEMA, maxTokens };
 }
 
-export function synthesizeRoundtable({ runId, ghRepo, base, baseSha, files = [], inputBudget = null, results = [], skippedProviders = [], openGithub = {}, adjudication = null, seats = null } = {}) {
+export function collectRoundtableSubFallbackSeats(rows = []) {
+  const byProvider = new Map();
+  for (const r of rows) {
+    if (r?.payer !== "subscription") continue;
+    const prev = byProvider.get(r.provider) ?? {
+      provider: r.provider,
+      model: r.model,
+      payer: "subscription",
+      transport: r.transport,
+      ...(r.subAuth ? { subAuth: r.subAuth } : {}),
+      ...(r.fallbackReason ? { reason: r.fallbackReason } : {}),
+      attempts: 0,
+    };
+    prev.attempts += 1;
+    if (!prev.subAuth && r.subAuth) prev.subAuth = r.subAuth;
+    byProvider.set(r.provider, prev);
+  }
+  return [...byProvider.values()];
+}
+
+export function synthesizeRoundtable({ runId, ghRepo, base, baseSha, files = [], inputBudget = null, results = [], skippedProviders = [], openGithub = {}, adjudication = null, seats = null, subFallbackSeats = null } = {}) {
   const rawFindings = collectRoundtableFindings(results);
   const byId = new Map(rawFindings.map((f) => [f.id, f]));
   const claimedIds = new Set();
@@ -310,9 +331,13 @@ export function synthesizeRoundtable({ runId, ghRepo, base, baseSha, files = [],
   const clusters = [...consensus, ...single];
 
   const succeeded = results.filter((r) => r.ok);
-  const auditCost = results.reduce((a, r) => a + (r.costUsd ?? 0), 0);
-  const adjCost = adjudication?.costUsd ?? 0;
+  const auditCost = results.reduce((a, r) => a + (r.costUsd ?? 0) + (r.apiCostUsd ?? 0), 0);
+  const adjCost = (adjudication?.costUsd ?? 0) + (adjudication?.apiCostUsd ?? 0);
   const totalCost = auditCost + adjCost;
+  const resolvedSubSeats = subFallbackSeats ?? collectRoundtableSubFallbackSeats([
+    ...results,
+    ...(adjudication && !adjudication.skipped ? [adjudication] : []),
+  ]);
 
   const verdict = !succeeded.length
     ? `roundtable ${runId}: 0 providers completed`
@@ -338,6 +363,7 @@ export function synthesizeRoundtable({ runId, ghRepo, base, baseSha, files = [],
   const skippedNotes = [
     ...skippedProviders.map((s) => `${s.provider} (${s.reason})`),
     ...results.filter((r) => !r.ok && r.errorCode === "timeout").map((r) => `${r.provider} (timeout)`),
+    ...results.filter((r) => !r.ok && r.payer === "subscription" && r.errorCode !== "timeout").map((r) => `${r.provider} (${r.errorCode ?? "sub-fallback failed"})`),
     ...(openGithub.skipped ? [`github-open-work (${openGithub.skipped})`] : []),
     ...(adjudication?.skipped && adjudication.skipped.startsWith("no provider open") ? [`adjudication (${adjudication.skipped})`] : []),
     ...(adjudication && !adjudication.skipped && !adjudication.ok ? [`adjudication (${adjudication.error ?? "failed"})`] : []),
@@ -345,6 +371,9 @@ export function synthesizeRoundtable({ runId, ghRepo, base, baseSha, files = [],
   L.push("", `SKIPPED: ${skippedNotes.length ? skippedNotes.join("; ") : "nothing"}`, "");
   L.push("## Source", `- target: ${ghRepo ?? "(local)"} @ origin/${base} (\`${baseSha}\`)`, `- files: ${files.join(", ")}`);
   if (seats?.length) L.push(`- ${seatSummary(seats).text}`);
+  if (resolvedSubSeats.length) {
+    L.push(`- subscription fallback ($0 API): ${resolvedSubSeats.map((s) => `${s.provider}=${s.model} via ${s.transport}${s.subAuth ? ` (${s.subAuth})` : ""}`).join(", ")}`);
+  }
   if (inputBudget) {
     const breakdown = (inputBudget.files ?? [])
       .map((f) => `${f.file} ~${formatApproxTokens(f.estimatedTokens)} (${f.sharePct}%)`)
@@ -356,15 +385,23 @@ export function synthesizeRoundtable({ runId, ghRepo, base, baseSha, files = [],
   L.push("## Providers", "", "| Provider | Model | Status | Cost USD | Findings | Verdict |", "|---|---|---|---|---:|---|");
   for (const r of results) {
     const fCount = r.parsed?.findings?.length ?? 0;
-    const status = r.ok ? "ok" : r.quotaRefusal ? "quota-refusal" : (r.errorCode ?? "error");
-    L.push(`| ${r.provider} | ${r.model} | ${status} | $${(r.costUsd ?? 0).toFixed(4)} | ${fCount} | ${String(r.parsed?.verdict ?? r.error ?? "").slice(0, 120)} |`);
+    const isSub = r.payer === "subscription";
+    const status = isSub
+      ? (r.ok ? `ok (${r.transport})` : `${r.errorCode ?? "error"} (${r.transport})`)
+      : (r.ok ? "ok" : r.quotaRefusal ? "quota-refusal" : (r.errorCode ?? "error"));
+    const rowCost = (r.costUsd ?? 0) + (r.apiCostUsd ?? 0);
+    L.push(`| ${r.provider} | ${r.model} | ${status} | $${rowCost.toFixed(4)} | ${fCount} | ${String(r.parsed?.verdict ?? r.error ?? "").slice(0, 120)} |`);
   }
   if (adjudication && !adjudication.skipped) {
-    const adjStatus = adjudication.ok ? "ok" : adjudication.quotaRefusal ? "quota-refusal" : (adjudication.errorCode ?? "error");
+    const adjIsSub = adjudication.payer === "subscription";
+    const adjStatus = adjIsSub
+      ? (adjudication.ok ? `ok (${adjudication.transport})` : `${adjudication.errorCode ?? "error"} (${adjudication.transport})`)
+      : (adjudication.ok ? "ok" : adjudication.quotaRefusal ? "quota-refusal" : (adjudication.errorCode ?? "error"));
+    const adjRowCost = (adjudication.costUsd ?? 0) + (adjudication.apiCostUsd ?? 0);
     const adjSummary = adjudication.ok
       ? `${consensus.length} consensus group(s) from ${rawFindings.length} finding(s)`
       : String(adjudication.error ?? "adjudication failed").slice(0, 120);
-    L.push(`| ${adjudication.provider} (adjudicator) | ${adjudication.model} | ${adjStatus} | $${(adjudication.costUsd ?? 0).toFixed(4)} | ${consensus.length} | ${adjSummary} |`);
+    L.push(`| ${adjudication.provider} (adjudicator) | ${adjudication.model} | ${adjStatus} | $${adjRowCost.toFixed(4)} | ${consensus.length} | ${adjSummary} |`);
   }
   for (const s of skippedProviders) {
     L.push(`| ${s.provider} | ${s.model ?? "-"} | skipped | $0.0000 | 0 | ${s.reason} |`);
@@ -409,6 +446,322 @@ export function resolveRoundtableMaxTokens({ rcfg = {}, provider = null, profile
   );
 }
 
+async function runSubFallbackAttempt({
+  cfg, deps, provider, profile, payload, phase, attemptId, subSpec = null, validateParsed = null,
+}) {
+  let resolvedSpec = subSpec;
+  if (!resolvedSpec) {
+    try {
+      resolvedSpec = subFallbackSpec(provider, profile.model, cfg);
+    } catch {
+      return {
+        ok: false,
+        payer: "subscription",
+        transport: null,
+        subAuth: null,
+        unavailable: true,
+        contentRefusal: false,
+        errorCode: "sub_fallback_unavailable",
+        error: formatSubFallbackUnavailable(provider, null, { screenFn: screen }),
+        usage: { input: 0, cachedInput: 0, output: 0 },
+        costUsd: 0,
+        parsed: null,
+        raw: { ok: false, unavailable: true, errorCode: "sub_fallback_unavailable" },
+      };
+    }
+  }
+  const { res, refused, subAuth } = await executeSubFallback({
+    provider,
+    model: profile.model,
+    phase,
+    payload,
+    spec: resolvedSpec,
+    cfg,
+    timeoutMs: payload.timeoutMs,
+    attemptId,
+    deps,
+  });
+  const usage = {
+    input: Number(res?.usage?.input ?? 0) || 0,
+    cachedInput: Number(res?.usage?.cachedInput ?? 0) || 0,
+    output: Number(res?.usage?.output ?? 0) || 0,
+  };
+  let parsed = res?.json ?? null;
+  if (!parsed && res?.ok && res?.text) {
+    try { parsed = JSON.parse(res.text); } catch { parsed = null; }
+  }
+  const validShape = Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && (!validateParsed || validateParsed(parsed)));
+  const unavailable = Boolean(res?.unavailable);
+  const ok = Boolean(res?.ok && !refused && !res?.timeout && !unavailable && validShape);
+  let errorCode = null;
+  let error = null;
+  if (!ok) {
+    if (unavailable) {
+      errorCode = subFallbackDiagnosticCode(res?.errorCode, screen) ?? "sub_auth_not_subscription";
+      error = formatSubFallbackUnavailable(provider, resolvedSpec, { screenFn: screen });
+    } else if (refused) {
+      errorCode = "refusal";
+      error = `${provider} subscription fallback refused (${subFallbackDiagnosticCode(res?.meta?.stopReason, screen) ?? "refusal"})`;
+    } else if (res?.ok && !validShape) {
+      const f = classifyRoundtableFailure(res, payload.maxTokens);
+      errorCode = f.errorCode;
+      error = f.errorCode === null && res?.json && phase === "adjudicate"
+        ? "invalid adjudication JSON output"
+        : f.error;
+    } else {
+      errorCode = subFallbackDiagnosticCode(res?.errorCode, screen) ?? (res?.timeout ? "timeout" : "sub_fallback_error");
+      const stopReason = subFallbackDiagnosticCode(res?.meta?.stopReason, screen);
+      error = formatSubFallbackFailed(
+        provider,
+        phase,
+        { errorCode, stopReason, transport: resolvedSpec.transport },
+        { screenFn: screen },
+      );
+    }
+  }
+  return {
+    ok,
+    payer: "subscription",
+    transport: resolvedSpec.transport,
+    subAuth,
+    unavailable,
+    contentRefusal: refused,
+    errorCode,
+    error,
+    usage,
+    costUsd: 0,
+    parsed: ok ? parsed : null,
+    raw: res ?? { ok: false, errorCode, error },
+  };
+}
+
+async function executeRoundtableSeat({
+  cfg,
+  deps,
+  callFn,
+  provider,
+  profile,
+  key,
+  payload,
+  phase,
+  subFallbackEnabled,
+  initialSubFallback = false,
+  subSpec = null,
+  fallbackReason = null,
+  runId,
+  attemptAt,
+  slotEntries,
+  repoRoot,
+  ghRepo,
+  baseSha,
+  seatSource,
+  readLedgerFn,
+  readClosuresFn,
+  appendLedgerFn,
+  closeProviderFn,
+  resolveKeyFn,
+  validateParsed = null,
+}) {
+  const pcfg = cfg.providers?.[provider] ?? {};
+  const ledgerIdBase = phase === "adjudicate" ? `${runId}-adjudicate-${provider}` : `${runId}-${provider}`;
+  const seatMeta = {
+    lane: "roundtable",
+    roundtableId: runId,
+    ...(phase === "adjudicate" ? { phase: "adjudicate" } : {}),
+    repo: repoRoot,
+    ghRepo,
+    baseSha,
+    provider,
+    model: profile.model,
+    ...(seatSource === "override" ? { seatSource: "override" } : {}),
+  };
+  const recordSub = async ({ reason, priorApiCostUsd = 0, priorApiUsage = null, apiQuotaRefusal = false } = {}) => {
+    const subRes = await runSubFallbackAttempt({
+      cfg,
+      deps,
+      provider,
+      profile,
+      payload,
+      phase,
+      attemptId: `${runId}-${phase}-${provider}`,
+      subSpec,
+      validateParsed,
+    });
+    appendLedgerFn({
+      id: ledgerIdBase,
+      at: attemptAt.toISOString(),
+      ...seatMeta,
+      payer: "subscription",
+      transport: subRes.transport,
+      ...(subRes.subAuth ? { subAuth: subRes.subAuth } : {}),
+      ...(reason ? { fallbackReason: reason } : {}),
+      usage: subRes.usage,
+      costUsd: 0,
+      keySource: "sub-fallback",
+      keySlot: null,
+      ok: subRes.ok,
+      refusal: false,
+      ...(subRes.contentRefusal ? { contentRefusal: true } : {}),
+      ...(!subRes.ok && subRes.errorCode ? { errorCode: subRes.errorCode } : {}),
+      ...(!subRes.ok ? { error: subRes.error } : {}),
+    });
+    return {
+      provider,
+      model: profile.model,
+      payer: "subscription",
+      transport: subRes.transport,
+      ...(subRes.subAuth ? { subAuth: subRes.subAuth } : {}),
+      ...(reason ? { fallbackReason: reason } : {}),
+      ok: subRes.ok,
+      quotaRefusal: false,
+      ...(apiQuotaRefusal ? { apiQuotaRefusal: true } : {}),
+      ...(priorApiCostUsd > 0 ? { apiCostUsd: priorApiCostUsd } : {}),
+      ...(priorApiUsage ? { apiUsage: priorApiUsage } : {}),
+      status: subRes.raw?.status ?? null,
+      errorCode: subRes.errorCode,
+      error: subRes.error,
+      usage: subRes.usage,
+      costUsd: 0,
+      parsed: subRes.parsed,
+      raw: subRes.raw,
+    };
+  };
+
+  if (initialSubFallback) return recordSub({ reason: fallbackReason });
+
+  let activeKey = key;
+  const keySlots = keySlotsForProvider(cfg, provider, { entries: slotEntries, now: attemptAt });
+  let currentField = key?.field ?? keySlots[0] ?? pcfg.keyField;
+  let priorUsage = null;
+  const exhaustedSlots = new Set();
+  const addPriorUsage = (quotaUsage) => (priorUsage
+    ? {
+        input: (priorUsage.input ?? 0) + (quotaUsage?.input ?? 0),
+        cachedInput: (priorUsage.cachedInput ?? 0) + (quotaUsage?.cachedInput ?? 0),
+        output: (priorUsage.output ?? 0) + (quotaUsage?.output ?? 0),
+      }
+    : quotaUsage);
+  const callApi = async (keyVal) => {
+    try { return await callFn(provider, pcfg, keyVal, payload); }
+    catch (e) { return { ok: false, status: 0, error: String(e?.message ?? e) }; }
+  };
+
+  let res = await callApi(activeKey.value);
+  const rotateDeps = { resolveKey: resolveKeyFn };
+  while (!res?.ok && isQuotaRefusal(res?.status ?? 0, res?.error ?? "")) {
+    exhaustedSlots.add(currentField);
+    let next = null;
+    for (const candidate of keySlots) {
+      if (candidate === currentField || exhaustedSlots.has(candidate)) continue;
+      const resolved = tryResolveBackupKey(cfg, provider, candidate, rotateDeps);
+      if (resolved) { next = { candidate, resolved }; break; }
+    }
+    if (!next) break;
+    // Refresh provider admission before EVERY backup dispatch (fail CLOSED).
+    const admission = tryReadAdmission(readClosuresFn, readLedgerFn);
+    if (!admission.ok) {
+      priorUsage = addPriorUsage(res?.usage ?? null);
+      res = { ok: false, status: 0, statusLabel: "admission_unreadable", error: "admission unreadable", admissionRefused: true, backupRefused: true, priorUsage };
+      break;
+    }
+    const freshOpen = providerOpen(provider, { closures: admission.closures, entries: admission.entries, providers: cfg.providers ?? {}, now: attemptAt });
+    if (!freshOpen.open) {
+      priorUsage = addPriorUsage(res?.usage ?? null);
+      res = { ok: false, status: 0, statusLabel: "provider_closed", error: `provider closed: ${freshOpen.reason}`, admissionRefused: true, backupRefused: true, priorUsage };
+      break;
+    }
+    priorUsage = addPriorUsage(res?.usage ?? null);
+    currentField = next.candidate;
+    activeKey = next.resolved;
+    res = await callApi(activeKey.value);
+  }
+
+  const attemptUsage = res?.usage ?? {};
+  const usage = priorUsage
+    ? {
+        input: (priorUsage.input ?? 0) + (attemptUsage.input ?? 0),
+        cachedInput: (priorUsage.cachedInput ?? 0) + (attemptUsage.cachedInput ?? 0),
+        output: (priorUsage.output ?? 0) + (attemptUsage.output ?? 0),
+      }
+    : attemptUsage;
+  const costUsd = roundtableCost(pcfg, profile, usage);
+  const quotaRefusal = Boolean(!res?.ok && !res?.backupRefused && isQuotaRefusal(res?.status ?? 0, res?.error ?? ""));
+  const providerClosedMidRun = Boolean(!res?.ok && res?.statusLabel === "provider_closed");
+  if (quotaRefusal) {
+    const terminalAdmission = tryReadAdmission(readClosuresFn, readLedgerFn);
+    if (terminalAdmission.ok) {
+      const freshOpen2 = providerOpen(provider, { closures: terminalAdmission.closures, entries: terminalAdmission.entries, providers: cfg.providers ?? {}, now: attemptAt });
+      if (freshOpen2.open) closeProviderFn(provider, "quota", (deps.nextRenewal ?? nextRenewal)(cfg, provider));
+    }
+  }
+  const tierFields = {
+    ...(profile.serviceTier ? { serviceTier: profile.serviceTier } : {}),
+    ...(profile.speed ? { speed: profile.speed } : {}),
+  };
+  if ((quotaRefusal || providerClosedMidRun) && subFallbackEnabled) {
+    appendLedgerFn({
+      id: `${ledgerIdBase}-api-refusal`,
+      at: attemptAt.toISOString(),
+      ...seatMeta,
+      ...tierFields,
+      usage,
+      costUsd,
+      keySource: activeKey.source,
+      keySlot: currentField,
+      refusal: true,
+      error: res?.status || "quota",
+      ok: false,
+    });
+    return recordSub({
+      reason: quotaRefusal ? "quota_refusal" : "provider_closed",
+      priorApiCostUsd: costUsd,
+      priorApiUsage: usage,
+      apiQuotaRefusal: quotaRefusal,
+    });
+  }
+
+  let parsed = res?.json ?? null;
+  if (!parsed && res?.ok && res?.text) {
+    try { parsed = JSON.parse(res.text); } catch { parsed = null; }
+  }
+  const ok = Boolean(res?.ok && parsed && (!validateParsed || validateParsed(parsed)));
+  const failure = ok || quotaRefusal ? { errorCode: null, error: null } : classifyRoundtableFailure(res, payload.maxTokens);
+  const errCode = failure.errorCode;
+  const errMsg = ok
+    ? null
+    : phase === "adjudicate"
+      ? (res?.ok && errCode === null && res?.json ? "invalid adjudication JSON output" : (failure.error ?? (res?.ok ? "invalid adjudication JSON output" : "adjudication failed")))
+      : (!res?.ok ? (res?.status ?? failure.error) : failure.error);
+  appendLedgerFn({
+    id: ledgerIdBase,
+    at: attemptAt.toISOString(),
+    ...seatMeta,
+    ...tierFields,
+    usage,
+    costUsd,
+    keySource: activeKey.source,
+    keySlot: currentField,
+    ...(quotaRefusal ? { refusal: true, terminal: true, error: res.status || "quota" } : {}),
+    ok,
+    ...(!ok && !quotaRefusal && errCode ? { errorCode: errCode } : {}),
+    ...(!ok && !quotaRefusal ? { error: errMsg } : {}),
+  });
+  return {
+    provider,
+    model: profile.model,
+    payer: "api",
+    ok,
+    quotaRefusal,
+    status: res?.status ?? null,
+    errorCode: errCode,
+    error: phase === "adjudicate" ? errMsg : failure.error,
+    usage,
+    costUsd,
+    parsed: ok ? parsed : null,
+    raw: res,
+  };
+}
+
 export async function runRoundtable({
   repo = process.cwd(),
   ghRepo = null,
@@ -420,11 +773,13 @@ export async function runRoundtable({
   timeoutMs = null,
   maxTokens = null,
   includeGithub = true,
+  subFallback = true,
   dryRun = false,
   cfg = loadConfig(),
   log = () => {},
   deps = {},
 } = {}) {
+  const subFallbackEnabled = subFallback !== false;
   if (timeoutMs !== null && timeoutMs !== undefined) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
       throw new Error(`roundtable: timeoutMs must be a positive integer, got ${JSON.stringify(timeoutMs)}`);
@@ -479,22 +834,47 @@ export async function runRoundtable({
 
   const planned = [];
   const skippedProviders = [];
+  const planSubFallbackSeat = (p, prof, reason) => {
+    let subSpec;
+    try {
+      subSpec = subFallbackSpec(p, prof.model, cfg);
+    } catch {
+      throw new Error(`roundtable: ${formatSubFallbackUnavailable(p, null, { screenFn: screen })}`);
+    }
+    planned.push({
+      provider: p,
+      profile: prof,
+      key: null,
+      subFallback: true,
+      subSpec,
+      fallbackReason: reason,
+    });
+  };
   for (const p of requested) {
     const prof = roundtableProfile(cfg, p, seatModelFor[p]);
     const open = providerOpen(p, { closures, entries, providers: cfg.providers ?? {}, now });
     if (!open.open) {
-      skippedProviders.push({ provider: p, model: prof.model, reason: open.reason });
+      if (subFallbackEnabled) {
+        planSubFallbackSeat(p, prof, open.reason);
+      } else {
+        skippedProviders.push({ provider: p, model: prof.model, reason: open.reason });
+      }
       continue;
     }
     if (dryRun) {
-      planned.push({ provider: p, profile: prof, key: null });
+      planned.push({ provider: p, profile: prof, key: null, subFallback: false, subSpec: null, fallbackReason: null });
       continue;
     }
     try {
       const key = resolveFirstProviderKey(cfg, p, { entries, now, resolve: resolveKeyFn });
-      planned.push({ provider: p, profile: prof, key });
+      planned.push({ provider: p, profile: prof, key, subFallback: false, subSpec: null, fallbackReason: null });
     } catch (e) {
-      skippedProviders.push({ provider: p, model: prof.model, reason: `key unavailable (${String(e.message).split("\n")[0]})` });
+      const reason = `key unavailable (${String(e.message).split("\n")[0]})`;
+      if (subFallbackEnabled) {
+        planSubFallbackSeat(p, prof, reason);
+      } else {
+        skippedProviders.push({ provider: p, model: prof.model, reason });
+      }
     }
   }
 
@@ -515,9 +895,19 @@ export async function runRoundtable({
   });
 
   if (dryRun) {
+    const subFallbackSeats = planned
+      .filter((x) => x.subFallback)
+      .map((x) => ({
+        provider: x.provider,
+        model: x.profile.model,
+        payer: "subscription",
+        transport: x.subSpec.transport,
+        reason: x.fallbackReason,
+      }));
     return {
       ok: planned.length > 0,
       dryRun: true,
+      subFallback: subFallbackEnabled,
       repo: repoRoot,
       ghRepo: gh,
       base: collected.base,
@@ -530,9 +920,12 @@ export async function runRoundtable({
       planned: planned.map((x) => ({
         provider: x.provider,
         ...x.profile,
+        payer: x.subFallback ? "subscription" : "api",
+        ...(x.subFallback ? { transport: x.subSpec.transport, fallbackReason: x.fallbackReason } : {}),
         maxTokens: resolveRoundtableMaxTokens({ rcfg, provider: x.provider, profile: x.profile, maxTokens }),
         timeoutMs: resolveRoundtableTimeoutMs({ rcfg, provider: x.provider, profile: x.profile, timeoutMs }),
       })),
+      ...(subFallbackSeats.length ? { subFallbackSeats } : {}),
       skippedProviders,
     };
   }
@@ -541,12 +934,12 @@ export async function runRoundtable({
   const defaultTimeoutMs = resolveRoundtableTimeoutMs({ rcfg, timeoutMs });
   const callFn = deps.callProvider ?? ((p, pcfg, keyVal, payload) => callWorkerChild(p, pcfg.keyField, keyVal, payload, { timeoutMs: payload.timeoutMs ?? defaultTimeoutMs, cfg }));
 
-  log(`roundtable ${runId} · ${gh ?? repoRoot} @ origin/${collected.base} (${collected.baseSha.slice(0, 7)}) · ~${inputBudget.estimatedTotalTokens} est tok · ${seatInfo.text} · providers ${planned.map((x) => `${x.provider}/${x.profile.model}`).join(", ") || "none"}`);
+  log(`roundtable ${runId} · ${gh ?? repoRoot} @ origin/${collected.base} (${collected.baseSha.slice(0, 7)}) · ~${inputBudget.estimatedTotalTokens} est tok · ${seatInfo.text} · providers ${planned.map((x) => `${x.provider}/${x.profile.model}${x.subFallback ? `[sub:${x.subSpec.transport}]` : ""}`).join(", ") || "none"}`);
   if (inputBudget.exceedsWarning) {
     log(inputBudget.warning);
   }
 
-  const settled = await Promise.all(planned.map(async ({ provider, profile, key }) => {
+  const settled = await Promise.all(planned.map(async ({ provider, profile, key, subFallback: initialSubFallback, subSpec, fallbackReason }) => {
     const pcfg = cfg.providers?.[provider] ?? {};
     const workerTimeoutMs = resolveRoundtableTimeoutMs({ rcfg, provider, profile, timeoutMs });
     const workerMaxTokens = resolveRoundtableMaxTokens({ rcfg, provider, profile, maxTokens });
@@ -564,134 +957,32 @@ export async function runRoundtable({
       ...(profile.thinkingLevel ? { thinkingLevel: profile.thinkingLevel } : {}),
       ...(pcfg.apiBaseUrl ? { apiBaseUrl: pcfg.apiBaseUrl } : {}),
     };
-    let activeKey = key;
-    const keySlots = keySlotsForProvider(cfg, provider, { entries, now });
-    let currentField = key?.field ?? keySlots[0] ?? pcfg.keyField;
-    let priorUsage = null;
-    const exhaustedSlots = new Set();
-    let rawRes;
-    let res;
-    try {
-      rawRes = await callFn(provider, pcfg, activeKey.value, payload);
-    } catch (e) {
-      rawRes = { ok: false, status: 0, error: String(e?.message ?? e) };
-    }
-    res = rawRes;
-    // Multi-key slot rotation: exhaust the active slot and retry the next
-    // resolvable backup BEFORE any provider closure, so roundtable never
-    // closes OpenAI while OPENAI_API_KEY_B is usable. Reported usage sums
-    // across attempts; only all-slots-exhausted closes below.
-    const rotateDeps = { resolveKey: resolveKeyFn };
-    while (!res?.ok && isQuotaRefusal(res?.status ?? 0, res?.error ?? "")) {
-      exhaustedSlots.add(currentField);
-      let next = null;
-      for (const candidate of keySlots) {
-        if (candidate === currentField || exhaustedSlots.has(candidate)) continue;
-        const resolved = tryResolveBackupKey(cfg, provider, candidate, rotateDeps);
-        if (!resolved) continue;
-        next = { candidate, resolved };
-        break;
-      }
-      if (!next) break;
-      // Refresh provider admission before EVERY backup dispatch.
-      // Fail CLOSED: unreadable admission refuses the backup.
-      {
-        const admission = tryReadAdmission(readClosuresFn, readLedgerFn);
-        if (!admission.ok) {
-          const quotaUsage = res?.usage ?? null;
-          priorUsage = priorUsage
-            ? { input: (priorUsage.input ?? 0) + (quotaUsage?.input ?? 0), cachedInput: (priorUsage.cachedInput ?? 0) + (quotaUsage?.cachedInput ?? 0), output: (priorUsage.output ?? 0) + (quotaUsage?.output ?? 0) }
-            : quotaUsage;
-          res = { ok: false, status: 0, statusLabel: "admission_unreadable", error: "admission unreadable", admissionRefused: true, backupRefused: true, priorUsage };
-          break;
-        }
-        const freshClosures = admission.closures;
-        const freshEntries = admission.entries;
-        const freshOpen = providerOpen(provider, { closures: freshClosures, entries: freshEntries, providers: cfg.providers ?? {}, now });
-        if (!freshOpen.open) {
-          // Refuse backup dispatch, settle known spend, no duplicate closure.
-          const quotaUsage = res?.usage ?? null;
-          priorUsage = priorUsage
-            ? { input: (priorUsage.input ?? 0) + (quotaUsage?.input ?? 0), cachedInput: (priorUsage.cachedInput ?? 0) + (quotaUsage?.cachedInput ?? 0), output: (priorUsage.output ?? 0) + (quotaUsage?.output ?? 0) }
-            : quotaUsage;
-          res = { ok: false, status: 0, statusLabel: "provider_closed", error: `provider closed: ${freshOpen.reason}`, admissionRefused: true, backupRefused: true, priorUsage };
-          break;
-        }
-      }
-      const quotaUsage = res?.usage ?? null;
-      priorUsage = priorUsage
-        ? { input: (priorUsage.input ?? 0) + (quotaUsage?.input ?? 0), cachedInput: (priorUsage.cachedInput ?? 0) + (quotaUsage?.cachedInput ?? 0), output: (priorUsage.output ?? 0) + (quotaUsage?.output ?? 0) }
-        : quotaUsage;
-      currentField = next.candidate;
-      activeKey = next.resolved;
-      try {
-        rawRes = await callFn(provider, pcfg, activeKey.value, payload);
-      } catch (e) {
-        rawRes = { ok: false, status: 0, error: String(e?.message ?? e) };
-      }
-      res = rawRes;
-    }
-    const attemptUsage = res?.usage ?? {};
-    const usage = priorUsage
-      ? { input: (priorUsage.input ?? 0) + (attemptUsage.input ?? 0), cachedInput: (priorUsage.cachedInput ?? 0) + (attemptUsage.cachedInput ?? 0), output: (priorUsage.output ?? 0) + (attemptUsage.output ?? 0) }
-      : attemptUsage;
-    const costUsd = roundtableCost(pcfg, profile, usage);
-    const quotaRefusal = Boolean(!res?.ok && !res?.backupRefused && isQuotaRefusal(res?.status ?? 0, res?.error ?? ""));
-    if (quotaRefusal) {
-      // Fail CLOSED before writing a closure: unreadable admission settles
-      // without closing.
-      const terminalAdmission = tryReadAdmission(readClosuresFn, readLedgerFn);
-      if (terminalAdmission.ok) {
-        const freshClosures2 = terminalAdmission.closures;
-        const freshEntries2 = terminalAdmission.entries;
-        const freshOpen2 = providerOpen(provider, { closures: freshClosures2, entries: freshEntries2, providers: cfg.providers ?? {}, now });
-        if (freshOpen2.open) {
-          closeProviderFn(provider, "quota", (deps.nextRenewal ?? nextRenewal)(cfg, provider));
-        }
-      }
-    }
-    let parsed = res?.json ?? null;
-    if (!parsed && res?.ok && res?.text) {
-      try { parsed = JSON.parse(res.text); } catch { parsed = null; }
-    }
-    const ok = Boolean(res?.ok && parsed);
-    const failure = ok || quotaRefusal ? { errorCode: null, error: null } : classifyRoundtableFailure(res, payload.maxTokens);
-    const entry = {
-      id: `${runId}-${provider}`,
-      at: now.toISOString(),
-      lane: "roundtable",
-      roundtableId: runId,
-      repo: repoRoot,
+    return executeRoundtableSeat({
+      cfg,
+      deps,
+      callFn,
+      provider,
+      profile,
+      key,
+      payload,
+      phase: "audit",
+      subFallbackEnabled,
+      initialSubFallback,
+      subSpec,
+      fallbackReason,
+      runId,
+      attemptAt: now,
+      slotEntries: entries,
+      repoRoot,
       ghRepo: gh,
       baseSha: collected.baseSha,
-      provider,
-      model: profile.model,
-      ...(seatSourceFor[provider] === "override" ? { seatSource: "override" } : {}),
-      ...(profile.serviceTier ? { serviceTier: profile.serviceTier } : {}),
-      ...(profile.speed ? { speed: profile.speed } : {}),
-      usage,
-      costUsd,
-      keySource: activeKey.source,
-      keySlot: currentField,
-      ...(quotaRefusal ? { refusal: true, terminal: true, error: res.status || "quota" } : {}),
-      ok,
-      ...(!ok && !quotaRefusal && failure.errorCode ? { errorCode: failure.errorCode } : {}),
-      ...(!ok && !quotaRefusal ? { error: !res?.ok ? (res?.status ?? failure.error) : failure.error } : {}),
-    };
-    appendLedgerFn(entry);
-    return {
-      provider,
-      model: profile.model,
-      ok,
-      quotaRefusal,
-      status: res?.status ?? null,
-      errorCode: failure.errorCode,
-      error: failure.error,
-      usage,
-      costUsd,
-      parsed,
-      raw: res,
-    };
+      seatSource: seatSourceFor[provider],
+      readLedgerFn,
+      readClosuresFn,
+      appendLedgerFn,
+      closeProviderFn,
+      resolveKeyFn,
+    });
   }));
 
   const rawFindings = collectRoundtableFindings(settled);
@@ -714,11 +1005,32 @@ export async function runRoundtable({
         providers: cfg.providers ?? {},
         now: adjNow,
       });
-      if (freshOpen.open) {
-        adjPlan = cand;
+      if (!freshOpen.open) {
+        adjClosedReasons.push(`${cand.provider} (${freshOpen.reason})`);
+        continue;
+      }
+      let adjKey = cand.key;
+      if (!adjKey) {
+        try {
+          adjKey = resolveFirstProviderKey(cfg, cand.provider, { entries: freshEntries, now: adjNow, resolve: resolveKeyFn });
+        } catch {
+          adjClosedReasons.push(`${cand.provider} (key unavailable)`);
+          adjKey = null;
+        }
+      }
+      if (adjKey) {
+        adjPlan = { ...cand, key: adjKey, useSubFallback: false };
         break;
       }
-      adjClosedReasons.push(`${cand.provider} (${freshOpen.reason})`);
+    }
+    if (!adjPlan && subFallbackEnabled && adjCandidates.length) {
+      const cand = adjCandidates[0];
+      adjPlan = {
+        ...cand,
+        key: null,
+        useSubFallback: true,
+        fallbackReason: cand.fallbackReason ?? adjClosedReasons[0] ?? "api_unavailable",
+      };
     }
     if (!adjPlan) {
       adjudication = {
@@ -726,7 +1038,7 @@ export async function runRoundtable({
         costUsd: 0,
       };
     } else {
-      const { provider, profile, key } = adjPlan;
+      const { provider, profile, key, useSubFallback, subSpec: adjSubSpec, fallbackReason: adjFallbackReason } = adjPlan;
       const pcfg = cfg.providers?.[provider] ?? {};
       const adjPrompt = buildAdjudicationPrompt({
         ghRepo: gh,
@@ -751,132 +1063,42 @@ export async function runRoundtable({
         ...(profile.thinkingLevel ? { thinkingLevel: profile.thinkingLevel } : {}),
         ...(pcfg.apiBaseUrl ? { apiBaseUrl: pcfg.apiBaseUrl } : {}),
       };
-      let adjActiveKey = key;
-      const adjKeySlots = keySlotsForProvider(cfg, provider, { entries: readLedgerFn(), now: adjNow });
-      let adjCurrentField = key?.field ?? adjKeySlots[0] ?? pcfg.keyField;
-      let adjPriorUsage = null;
-      const adjExhaustedSlots = new Set();
-      let res;
-      try {
-        res = await callFn(provider, pcfg, adjActiveKey.value, adjPayload);
-      } catch (e) {
-        res = { ok: false, status: 0, error: String(e?.message ?? e) };
-      }
-      const adjRotateDeps = { resolveKey: resolveKeyFn };
-      while (!res?.ok && isQuotaRefusal(res?.status ?? 0, res?.error ?? "")) {
-        adjExhaustedSlots.add(adjCurrentField);
-        let next = null;
-        for (const candidate of adjKeySlots) {
-          if (candidate === adjCurrentField || adjExhaustedSlots.has(candidate)) continue;
-          const resolved = tryResolveBackupKey(cfg, provider, candidate, adjRotateDeps);
-          if (!resolved) continue;
-          next = { candidate, resolved };
-          break;
-        }
-        if (!next) break;
-        {
-          const admission = tryReadAdmission(readClosuresFn, readLedgerFn);
-          if (!admission.ok) {
-            const quotaUsage = res?.usage ?? null;
-            adjPriorUsage = adjPriorUsage
-              ? { input: (adjPriorUsage.input ?? 0) + (quotaUsage?.input ?? 0), cachedInput: (adjPriorUsage.cachedInput ?? 0) + (quotaUsage?.cachedInput ?? 0), output: (adjPriorUsage.output ?? 0) + (quotaUsage?.output ?? 0) }
-              : quotaUsage;
-            res = { ok: false, status: 0, statusLabel: "admission_unreadable", error: "admission unreadable", admissionRefused: true, backupRefused: true, priorUsage: adjPriorUsage };
-            break;
-          }
-          const freshClosures = admission.closures;
-          const freshEntries = admission.entries;
-          const freshOpen = providerOpen(provider, { closures: freshClosures, entries: freshEntries, providers: cfg.providers ?? {}, now: adjNow });
-          if (!freshOpen.open) {
-            const quotaUsage = res?.usage ?? null;
-            adjPriorUsage = adjPriorUsage
-              ? { input: (adjPriorUsage.input ?? 0) + (quotaUsage?.input ?? 0), cachedInput: (adjPriorUsage.cachedInput ?? 0) + (quotaUsage?.cachedInput ?? 0), output: (adjPriorUsage.output ?? 0) + (quotaUsage?.output ?? 0) }
-              : quotaUsage;
-            res = { ok: false, status: 0, statusLabel: "provider_closed", error: `provider closed: ${freshOpen.reason}`, admissionRefused: true, backupRefused: true, priorUsage: adjPriorUsage };
-            break;
-          }
-        }
-        const quotaUsage = res?.usage ?? null;
-        adjPriorUsage = adjPriorUsage
-          ? { input: (adjPriorUsage.input ?? 0) + (quotaUsage?.input ?? 0), cachedInput: (adjPriorUsage.cachedInput ?? 0) + (quotaUsage?.cachedInput ?? 0), output: (adjPriorUsage.output ?? 0) + (quotaUsage?.output ?? 0) }
-          : quotaUsage;
-        adjCurrentField = next.candidate;
-        adjActiveKey = next.resolved;
-        try {
-          res = await callFn(provider, pcfg, adjActiveKey.value, adjPayload);
-        } catch (e) {
-          res = { ok: false, status: 0, error: String(e?.message ?? e) };
-        }
-      }
-      const adjAttemptUsage = res?.usage ?? {};
-      const usage = adjPriorUsage
-        ? { input: (adjPriorUsage.input ?? 0) + (adjAttemptUsage.input ?? 0), cachedInput: (adjPriorUsage.cachedInput ?? 0) + (adjAttemptUsage.cachedInput ?? 0), output: (adjPriorUsage.output ?? 0) + (adjAttemptUsage.output ?? 0) }
-        : adjAttemptUsage;
-      const costUsd = roundtableCost(pcfg, profile, usage);
-      const quotaRefusal = Boolean(!res?.ok && !res?.backupRefused && isQuotaRefusal(res?.status ?? 0, res?.error ?? ""));
-      if (quotaRefusal) {
-        const terminalAdmission = tryReadAdmission(readClosuresFn, readLedgerFn);
-        if (terminalAdmission.ok) {
-          const freshClosures2 = terminalAdmission.closures;
-          const freshEntries2 = terminalAdmission.entries;
-          const freshOpen2 = providerOpen(provider, { closures: freshClosures2, entries: freshEntries2, providers: cfg.providers ?? {}, now: adjNow });
-          if (freshOpen2.open) closeProviderFn(provider, "quota", (deps.nextRenewal ?? nextRenewal)(cfg, provider));
-        }
-      }
-      let parsed = res?.json ?? null;
-      if (!parsed && res?.ok && res?.text) {
-        try { parsed = JSON.parse(res.text); } catch { parsed = null; }
-      }
-      const ok = Boolean(res?.ok && parsed && Array.isArray(parsed.consensus_groups));
-      const failure = ok || quotaRefusal
-        ? { errorCode: null, error: null }
-        : classifyRoundtableFailure(res, adjPayload.maxTokens);
-      const errCode = failure.errorCode;
-      const errMsg = ok
-        ? null
-        : res?.ok && failure.errorCode === null && res?.json
-          ? "invalid adjudication JSON output"
-          : (failure.error ?? (res?.ok ? "invalid adjudication JSON output" : "adjudication failed"));
-      appendLedgerFn({
-        id: `${runId}-adjudicate-${provider}`,
-        at: adjNow.toISOString(),
-        lane: "roundtable",
-        roundtableId: runId,
+      adjudication = await executeRoundtableSeat({
+        cfg,
+        deps,
+        callFn,
+        provider,
+        profile,
+        key,
+        payload: adjPayload,
         phase: "adjudicate",
-        repo: repoRoot,
+        subFallbackEnabled,
+        initialSubFallback: useSubFallback,
+        subSpec: adjSubSpec,
+        fallbackReason: adjFallbackReason,
+        runId,
+        attemptAt: adjNow,
+        slotEntries: readLedgerFn(),
+        repoRoot,
         ghRepo: gh,
         baseSha: collected.baseSha,
-        provider,
-        model: profile.model,
-        ...(seatSourceFor[provider] === "override" ? { seatSource: "override" } : {}),
-        ...(profile.serviceTier ? { serviceTier: profile.serviceTier } : {}),
-        ...(profile.speed ? { speed: profile.speed } : {}),
-        usage,
-        costUsd,
-        keySource: adjActiveKey.source,
-        keySlot: adjCurrentField,
-        ...(quotaRefusal ? { refusal: true, terminal: true, error: res.status || "quota" } : {}),
-        ok,
-        ...(!ok && !quotaRefusal && errCode ? { errorCode: errCode } : {}),
-        ...(!ok && !quotaRefusal ? { error: errMsg } : {}),
+        seatSource: seatSourceFor[provider],
+        readLedgerFn,
+        readClosuresFn,
+        appendLedgerFn,
+        closeProviderFn,
+        resolveKeyFn,
+        validateParsed: (p) => Array.isArray(p.consensus_groups),
       });
-      adjudication = {
-        ok,
-        provider,
-        model: profile.model,
-        quotaRefusal,
-        errorCode: errCode,
-        error: errMsg,
-        usage,
-        costUsd,
-        parsed: ok ? parsed : null,
-        raw: res,
-      };
     }
   } else {
     adjudication = { skipped: "fewer than 2 providers returned findings", costUsd: 0 };
   }
 
+  const subFallbackSeats = collectRoundtableSubFallbackSeats([
+    ...settled,
+    ...(adjudication && !adjudication.skipped ? [adjudication] : []),
+  ]);
   const synthesis = synthesizeRoundtable({
     runId,
     ghRepo: gh,
@@ -889,9 +1111,15 @@ export async function runRoundtable({
     openGithub,
     adjudication,
     seats,
+    subFallbackSeats,
   });
 
-  const allBilled = [...settled, ...(adjudication && !adjudication.skipped ? [adjudication] : [])];
+  const allBilled = [
+    ...settled,
+    ...settled.filter((r) => r.apiUsage).map((r) => ({ usage: r.apiUsage })),
+    ...(adjudication && !adjudication.skipped ? [adjudication] : []),
+    ...(adjudication?.apiUsage ? [{ usage: adjudication.apiUsage }] : []),
+  ];
   const sumField = (k) => allBilled.reduce((a, r) => a + (r.usage?.[k] ?? 0), 0);
   const totalUsage = { input: sumField("input"), cachedInput: sumField("cachedInput"), output: sumField("output") };
   const brief = (deps.writeBrief ?? writeBrief)({
@@ -899,7 +1127,10 @@ export async function runRoundtable({
     decision: {
       provider: settled.map((r) => r.provider).join("+") || null,
       primary: "openai",
-      reasons: skippedProviders.map((s) => `${s.provider}: ${s.reason}`),
+      reasons: [
+        ...skippedProviders.map((s) => `${s.provider}: ${s.reason}`),
+        ...subFallbackSeats.map((s) => `${s.provider}: payer=subscription (${s.transport})`),
+      ],
     },
     model: settled.map((r) => r.model).join("+") || "none",
     usage: totalUsage,
@@ -911,14 +1142,38 @@ export async function runRoundtable({
       files: collected.fileContents.map((f) => f.file),
       inputBudget,
       openGithub,
+      subFallback: subFallbackEnabled,
+      ...(subFallbackSeats.length ? { subFallbackSeats } : {}),
       consensusCount: synthesis.consensus.length,
       singleCount: synthesis.single.length,
       adjudication: adjudication?.skipped
         ? { skipped: adjudication.skipped }
         : adjudication
-          ? { ok: adjudication.ok, provider: adjudication.provider, model: adjudication.model, costUsd: adjudication.costUsd, errorCode: adjudication.errorCode ?? null, error: adjudication.error }
+          ? {
+              ok: adjudication.ok,
+              provider: adjudication.provider,
+              model: adjudication.model,
+              payer: adjudication.payer ?? "api",
+              ...(adjudication.transport ? { transport: adjudication.transport } : {}),
+              ...(adjudication.subAuth ? { subAuth: adjudication.subAuth } : {}),
+              costUsd: adjudication.costUsd,
+              errorCode: adjudication.errorCode ?? null,
+              error: adjudication.error,
+            }
           : null,
-      providers: settled.map((r) => ({ provider: r.provider, model: r.model, ok: r.ok, quotaRefusal: r.quotaRefusal, costUsd: r.costUsd, errorCode: r.errorCode ?? null, error: r.error })),
+      providers: settled.map((r) => ({
+        provider: r.provider,
+        model: r.model,
+        payer: r.payer ?? "api",
+        ...(r.transport ? { transport: r.transport } : {}),
+        ...(r.subAuth ? { subAuth: r.subAuth } : {}),
+        ...(r.fallbackReason ? { fallbackReason: r.fallbackReason } : {}),
+        ok: r.ok,
+        quotaRefusal: r.quotaRefusal,
+        costUsd: r.costUsd,
+        errorCode: r.errorCode ?? null,
+        error: r.error,
+      })),
       skippedProviders,
       seatRoster: seatInfo.roster,
       seats,
@@ -936,6 +1191,8 @@ export async function runRoundtable({
   return {
     ok: settled.some((r) => r.ok),
     runId,
+    subFallback: subFallbackEnabled,
+    ...(subFallbackSeats.length ? { subFallbackSeats } : {}),
     repo: repoRoot,
     ghRepo: gh,
     base: collected.base,

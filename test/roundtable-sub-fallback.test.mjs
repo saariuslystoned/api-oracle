@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
@@ -9,9 +9,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { loadConfig, ROOT } from "../src/config.mjs";
+import { writeBrief as realWriteBrief } from "../src/brief.mjs";
 import { parseConverge } from "../src/cli.mjs";
 import { effectiveLedgerEntries } from "../src/ledger.mjs";
 import { runConverge } from "../src/roundtable/converge.mjs";
+import { runRoundtable } from "../src/roundtable/run.mjs";
 import { isCompatiblePanel, panelFor } from "../src/roundtable/converge-dispatch.mjs";
 import { hash } from "../src/roundtable/converge-state.mjs";
 import {
@@ -1234,4 +1236,434 @@ test("14. Finding 6: actionable unavailable recovery message identifies harness 
     assert.ok(out.stopReason.includes(`oracle roundtable converge --resume ${f.runId}`), `missing resume command in: ${out.stopReason}`);
     assert.ok(out.stopReason.includes("--no-sub-fallback"), `missing --no-sub-fallback in: ${out.stopReason}`);
   }
+});
+
+function createAuditFixture(t, {
+  closures = {},
+  ledgerSeed = [],
+  apiRespond = null,
+  subRespond = null,
+  cfg = loadConfig(),
+  env = null,
+} = {}) {
+  const root = temp(t);
+  const runId = "20261230-170000-rt1";
+  const ledger = [...ledgerSeed];
+  const closed = [];
+  const liveClosures = { ...closures };
+  const apiCalls = [];
+  const subCalls = [];
+  const briefs = [];
+  const now = new Date("2026-12-30T17:00:00Z");
+  const defaultAuditJson = (provider, via) => ({
+    verdict: `${provider} via ${via} found race`,
+    states: ["idle", "active"],
+    invariants: ["single writer"],
+    findings: [
+      {
+        severity: "high",
+        location: "src/state.ts:12",
+        title: `Race (${provider})`,
+        interleaving: "concurrent update across await",
+        suggested_guard: "serialize state write",
+      },
+    ],
+    skipped: "nothing",
+  });
+  const defaultAdjJson = {
+    consensus_groups: [
+      {
+        finding_ids: ["F1", "F2"],
+        severity: "high",
+        location: "src/state.ts:12",
+        title: "Shared state race",
+        interleaving: "concurrent update across await",
+        suggested_guard: "serialize state write",
+        rationale: "Both seats report the same race.",
+      },
+    ],
+    notes: "consensus verified",
+  };
+  const deps = {
+    now: () => now,
+    newId: () => runId,
+    readLedger: () => ledger,
+    appendLedger: (e) => ledger.push(e),
+    readClosures: () => ({ ...liveClosures }),
+    closeProvider: (p, r, u) => {
+      closed.push({ provider: p, reason: r, until: u });
+      liveClosures[p] = { reason: r, until: u };
+    },
+    resolveKey: (_c, p, opts) => ({ value: `dummy-${opts?.field ?? p}`, field: opts?.field ?? `${p.toUpperCase()}_API_KEY`, source: "test" }),
+    collectFreshRemoteFiles: () => ({
+      base: "main",
+      baseSha: "abc1234567890def",
+      fileContents: [{ file: "src/state.ts", content: "export async function step() {}\n", bytes: 32, truncated: false }],
+    }),
+    fetchOpenGithubWork: () => ({ openPrs: [], openIssues: [], skipped: null }),
+    writeBrief: (b) => realWriteBrief({ ...b, runsDir: join(root, "runs") }),
+    ...(env ? { env } : {}),
+    callProvider: async (provider, _pcfg, _keyVal, payload) => {
+      const phase = payload.op === "roundtable-adjudicate" ? "adjudicate" : "audit";
+      const call = { provider, phase, payload };
+      apiCalls.push(call);
+      if (apiRespond) {
+        const custom = await apiRespond(call);
+        if (custom) return custom;
+      }
+      return {
+        ok: true,
+        usage: { input: 1000, cachedInput: 0, output: 100 },
+        json: phase === "adjudicate" ? defaultAdjJson : defaultAuditJson(provider, "api"),
+      };
+    },
+    subFallbackFn: async (req) => {
+      subCalls.push(req);
+      if (subRespond) {
+        const custom = await subRespond(req);
+        if (custom) return custom;
+      }
+      return {
+        ok: true,
+        usage: { input: 500, cachedInput: 0, output: 80 },
+        subAuth: req.provider === "anthropic" ? "claude.ai:max" : `oauth:${req.spec.piProvider}`,
+        json: req.phase === "adjudicate" ? defaultAdjJson : defaultAuditJson(req.provider, "sub"),
+      };
+    },
+  };
+  return {
+    root,
+    runId,
+    ledger,
+    closed,
+    liveClosures,
+    apiCalls,
+    subCalls,
+    briefs,
+    deps,
+    cfg,
+    run: (opts = {}) => runRoundtable({
+      repo: root,
+      ghRepo: "example-org/demo",
+      base: "main",
+      files: ["src/state.ts"],
+      cfg,
+      deps,
+      ...opts,
+    }),
+  };
+}
+
+test("15. Plain oracle roundtable: closed/cap-reached/keyless seats fall back to exact same-model subscription ($0 API) while open API seats spend credits first", async t => {
+  // 15a. Anthropic closed on quota + Gemini at monthly cap -> OpenAI runs on API first, Anthropic & Gemini fall back to subscription.
+  const f = createAuditFixture(t, {
+    closures: { anthropic: { reason: "quota", until: "2027-01-01T00:00:00Z" } },
+    ledgerSeed: [{ id: "prior-gem", at: "2026-12-15T00:00:00Z", provider: "gemini", costUsd: 496 }],
+  });
+  const out = await f.run();
+  assert.equal(out.ok, true);
+  assert.equal(out.subFallback, true);
+  assert.deepEqual(f.apiCalls.filter(c => c.phase === "audit").map(c => c.provider), ["openai"]);
+  assert.deepEqual(f.subCalls.map(c => [c.provider, c.model, c.spec.transport]).sort((a, b) => a[0].localeCompare(b[0])), [
+    ["anthropic", "claude-fable-5-2", "sub-fallback:claude"],
+    ["gemini", "gemini-4-carbon", "sub-fallback:pi-google-ai-ultra"],
+  ]);
+  // Adjudication prefers open API seat (OpenAI).
+  assert.equal(out.adjudication.provider, "openai");
+  assert.equal(out.adjudication.payer, "api");
+  assert.equal(out.synthesis.consensus.length, 1);
+
+  const oaiRes = out.results.find(r => r.provider === "openai");
+  const antRes = out.results.find(r => r.provider === "anthropic");
+  const gemRes = out.results.find(r => r.provider === "gemini");
+  assert.equal(oaiRes.payer, "api");
+  assert.ok(oaiRes.costUsd > 0);
+  assert.equal(antRes.payer, "subscription");
+  assert.equal(antRes.transport, "sub-fallback:claude");
+  assert.equal(antRes.subAuth, "claude.ai:max");
+  assert.equal(antRes.costUsd, 0);
+  assert.equal(gemRes.payer, "subscription");
+  assert.equal(gemRes.transport, "sub-fallback:pi-google-ai-ultra");
+  assert.equal(gemRes.subAuth, "oauth:google-ai-ultra");
+  assert.equal(gemRes.costUsd, 0);
+
+  assert.equal(out.subFallbackSeats.length, 2);
+  assert.deepEqual(
+    out.subFallbackSeats.map(s => ({ provider: s.provider, model: s.model, payer: s.payer, transport: s.transport })).sort((a, b) => a.provider.localeCompare(b.provider)),
+    [
+      { provider: "anthropic", model: "claude-fable-5-2", payer: "subscription", transport: "sub-fallback:claude" },
+      { provider: "gemini", model: "gemini-4-carbon", payer: "subscription", transport: "sub-fallback:pi-google-ai-ultra" },
+    ],
+  );
+  assert.equal(out.brief.extra?.subFallbackSeats?.length ?? JSON.parse(read(join(out.brief.dir, "meta.json"))).subFallbackSeats.length, 2);
+  const meta = JSON.parse(read(join(out.brief.dir, "meta.json")));
+  assert.equal(meta.subFallbackSeats.length, 2);
+  assert.equal(meta.providers.find(p => p.provider === "anthropic").payer, "subscription");
+  assert.equal(meta.providers.find(p => p.provider === "openai").payer, "api");
+
+  const md = read(join(out.brief.dir, "brief.md"));
+  assert.match(md, /- provider: .*anthropic: payer=subscription \(sub-fallback:claude\)/);
+  assert.match(md, /- subscription fallback \(\$0 API\): anthropic=claude-fable-5-2 via sub-fallback:claude \(claude\.ai:max\), gemini=gemini-4-carbon via sub-fallback:pi-google-ai-ultra \(oauth:google-ai-ultra\)/);
+  assert.match(md, /\| anthropic \| claude-fable-5-2 \| ok \(sub-fallback:claude\) \| \$0\.0000 \|/);
+  assert.match(md, /\| gemini \| gemini-4-carbon \| ok \(sub-fallback:pi-google-ai-ultra\) \| \$0\.0000 \|/);
+
+  const antLedger = f.ledger.find(e => e.provider === "anthropic");
+  assert.equal(antLedger.payer, "subscription");
+  assert.equal(antLedger.transport, "sub-fallback:claude");
+  assert.equal(antLedger.subAuth, "claude.ai:max");
+  assert.equal(antLedger.costUsd, 0);
+  assert.equal(antLedger.keySlot, null);
+  assert.equal(antLedger.keySource, "sub-fallback");
+
+  // 15b. Missing API key on OpenAI falls back to pi-openai-codex without closing OpenAI.
+  const fKey = createAuditFixture(t);
+  const origResolve = fKey.deps.resolveKey;
+  fKey.deps.resolveKey = (cfg, p, opts) => {
+    if (p === "openai") throw new Error("OPENAI_API_KEY not synced");
+    return origResolve(cfg, p, opts);
+  };
+  const outKey = await fKey.run();
+  assert.equal(outKey.ok, true);
+  assert.deepEqual(fKey.closed, []);
+  assert.equal(fKey.apiCalls.filter(c => c.provider === "openai").length, 0);
+  const oaiKeyRes = outKey.results.find(r => r.provider === "openai");
+  assert.equal(oaiKeyRes.payer, "subscription");
+  assert.equal(oaiKeyRes.model, "gpt-6.3-astra");
+  assert.equal(oaiKeyRes.transport, "sub-fallback:pi-openai-codex");
+  assert.equal(oaiKeyRes.costUsd, 0);
+});
+
+test("16. Plain oracle roundtable: live API quotaRefusal closes provider and falls back to subscription seat (including adjudication when all seats deplete)", async t => {
+  const quota400 = {
+    ok: false,
+    status: 400,
+    error: '{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."}}',
+  };
+  // 16a. Anthropic HTTP 400 quotaRefusal falls back to claude subscription while OpenAI + Gemini stay on API.
+  const f = createAuditFixture(t, {
+    apiRespond: (call) => (call.provider === "anthropic" ? quota400 : null),
+  });
+  const out = await f.run();
+  assert.equal(out.ok, true);
+  assert.deepEqual(f.closed.map(c => c.provider), ["anthropic"]);
+  assert.equal(f.subCalls.length, 1);
+  assert.equal(f.subCalls[0].provider, "anthropic");
+  assert.equal(f.subCalls[0].model, "claude-fable-5-2");
+
+  const antRes = out.results.find(r => r.provider === "anthropic");
+  assert.equal(antRes.ok, true);
+  assert.equal(antRes.payer, "subscription");
+  assert.equal(antRes.transport, "sub-fallback:claude");
+  assert.equal(antRes.apiQuotaRefusal, true);
+  assert.equal(antRes.quotaRefusal, false);
+  assert.equal(antRes.costUsd, 0);
+  assert.equal(out.subFallbackSeats.length, 1);
+  assert.equal(out.subFallbackSeats[0].provider, "anthropic");
+
+  const antRows = f.ledger.filter(e => e.provider === "anthropic");
+  assert.equal(antRows.length, 2, "records API refusal row + $0 subscription fallback row");
+  assert.equal(antRows[0].refusal, true);
+  assert.equal(antRows[1].payer, "subscription");
+  assert.equal(antRows[1].costUsd, 0);
+  assert.equal(antRows[1].ok, true);
+
+  // 16b. When all 3 providers hit quotaRefusal, adjudication also falls back cleanly to subscription ($0 API).
+  const fAll = createAuditFixture(t, {
+    apiRespond: () => quota400,
+  });
+  const outAll = await fAll.run();
+  assert.equal(outAll.ok, true);
+  assert.equal(outAll.synthesis.totalCostUsd, 0);
+  assert.equal(outAll.adjudication.ok, true);
+  assert.equal(outAll.adjudication.payer, "subscription");
+  assert.equal(outAll.adjudication.costUsd, 0);
+  assert.equal(outAll.synthesis.consensus.length, 1);
+  assert.equal(outAll.subFallbackSeats.length, 3);
+
+  // 16c. Content refusal NEVER triggers subscription fallback.
+  const fRefusal = createAuditFixture(t, {
+    apiRespond: (call) => (call.provider === "anthropic" ? { ok: true, usage: { input: 100, output: 5 }, meta: { stopReason: "refusal" } } : null),
+  });
+  const outRefusal = await fRefusal.run();
+  assert.equal(outRefusal.subFallbackSeats, undefined);
+  assert.equal(fRefusal.subCalls.length, 0);
+  assert.equal(fRefusal.closed.length, 0);
+  assert.equal(outRefusal.results.find(r => r.provider === "anthropic").ok, false);
+});
+
+test("17. Plain oracle roundtable: --no-sub-fallback preserves old skip behavior for closed, keyless, and quota-refused seats", async t => {
+  const quota400 = {
+    ok: false,
+    status: 400,
+    error: '{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits."}}',
+  };
+  const f = createAuditFixture(t, {
+    closures: { gemini: { reason: "quota", until: "2027-01-01T00:00:00Z" } },
+    apiRespond: (call) => (call.provider === "anthropic" ? quota400 : null),
+  });
+  const out = await f.run({ subFallback: false });
+  assert.equal(out.subFallback, false);
+  assert.equal(out.subFallbackSeats, undefined);
+  assert.equal(f.subCalls.length, 0);
+  assert.deepEqual(out.skippedProviders.map(s => s.provider), ["gemini"]);
+  const antRes = out.results.find(r => r.provider === "anthropic");
+  assert.equal(antRes.ok, false);
+  assert.equal(antRes.quotaRefusal, true);
+  assert.equal(antRes.payer, "api");
+  assert.equal(out.results.find(r => r.provider === "openai").ok, true);
+});
+
+test("18. Plain oracle roundtable: --dry-run --json honestly shows API vs subscription fallback vs skipped seats", async t => {
+  const root = temp(t);
+  const bare = join(root, "origin.git");
+  const clone = join(root, "repo");
+  const stateDir = join(root, "state");
+  const runsDir = join(root, "runs");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runsDir, { recursive: true });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bare], { stdio: "ignore" });
+  execFileSync("git", ["clone", bare, clone], { stdio: "ignore" });
+  execFileSync("git", ["-C", clone, "config", "user.name", "Test"], { stdio: "ignore" });
+  execFileSync("git", ["-C", clone, "config", "user.email", "t@e"], { stdio: "ignore" });
+  mkdirSync(join(clone, "src"), { recursive: true });
+  writeFileSync(join(clone, "src", "state.ts"), "export const v = 1;\n");
+  execFileSync("git", ["-C", clone, "add", "."], { stdio: "ignore" });
+  execFileSync("git", ["-C", clone, "commit", "-m", "init"], { stdio: "ignore" });
+  execFileSync("git", ["-C", clone, "push", "-u", "origin", "main"], { stdio: "ignore" });
+
+  writeFileSync(join(stateDir, "closures.json"), JSON.stringify({
+    anthropic: { reason: "quota", until: "2099-01-01T00:00:00Z" },
+  }));
+
+  const cliEnv = {
+    HOME: root,
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    ORACLE_STATE_DIR: stateDir,
+    ORACLE_RUNS_DIR: runsDir,
+    ORACLE_NO_PROMPT: "1",
+    ORACLE_IGNORE_USER_CONFIG: "1",
+  };
+  const runCli = (...extraArgs) => spawnSync(
+    process.execPath,
+    [join(ROOT, "bin/oracle"), "roundtable", "--repo", clone, "--file", "src/state.ts", "--no-github", "--dry-run", ...extraArgs],
+    { encoding: "utf8", env: cliEnv },
+  );
+
+  // Default: Anthropic closed -> planned as subscription fallback; OpenAI & Gemini planned as API.
+  const defaultDry = runCli("--json");
+  assert.equal(defaultDry.status, 0, defaultDry.stderr);
+  const defJson = JSON.parse(defaultDry.stdout);
+  assert.equal(defJson.dryRun, true);
+  assert.equal(defJson.subFallback, true);
+  assert.deepEqual(defJson.skippedProviders, []);
+  assert.deepEqual(
+    defJson.planned.map(p => ({ provider: p.provider, model: p.model, payer: p.payer, transport: p.transport ?? null })),
+    [
+      { provider: "openai", model: "gpt-6.3-astra", payer: "api", transport: null },
+      { provider: "anthropic", model: "claude-fable-5-2", payer: "subscription", transport: "sub-fallback:claude" },
+      { provider: "gemini", model: "gemini-4-carbon", payer: "api", transport: null },
+    ],
+  );
+  assert.deepEqual(defJson.subFallbackSeats, [
+    { provider: "anthropic", model: "claude-fable-5-2", payer: "subscription", transport: "sub-fallback:claude", reason: "closed: quota until 2099-01-01T00:00:00Z" },
+  ]);
+
+  // Human dry-run line indicates subscription fallback transport.
+  const humanDry = runCli();
+  assert.equal(humanDry.status, 0);
+  assert.match(humanDry.stdout, /anthropic\/claude-fable-5-2\[sub:sub-fallback:claude\]/);
+
+  // --no-sub-fallback: Anthropic is skipped instead of planned as subscription.
+  const noSubDry = runCli("--no-sub-fallback", "--json");
+  assert.equal(noSubDry.status, 0, noSubDry.stderr);
+  const noSubJson = JSON.parse(noSubDry.stdout);
+  assert.equal(noSubJson.subFallback, false);
+  assert.equal(noSubJson.subFallbackSeats, undefined);
+  assert.deepEqual(noSubJson.planned.map(p => ({ provider: p.provider, payer: p.payer })), [
+    { provider: "openai", payer: "api" },
+    { provider: "gemini", payer: "api" },
+  ]);
+  assert.deepEqual(noSubJson.skippedProviders, [
+    { provider: "anthropic", model: "claude-fable-5-2", reason: "closed: quota until 2099-01-01T00:00:00Z" },
+  ]);
+});
+
+test("19. Plain oracle roundtable: fail-closed when subscription CLI auth is unavailable, preserves seat-model overrides, and isolates env in real subprocesses", async t => {
+  // 19a. Unavailable subscription auth fails closed for that seat without aborting healthy API peers.
+  const fAuth = createAuditFixture(t, {
+    closures: { anthropic: { reason: "quota", until: "2027-01-01T00:00:00Z" } },
+  });
+  delete fAuth.deps.subFallbackFn;
+  fAuth.deps.subAuthFn = async () => ({
+    ok: false,
+    unavailable: true,
+    errorCode: "sub_auth_not_subscription",
+    error: "not authenticated with subscription",
+  });
+  const outAuth = await fAuth.run();
+  assert.equal(outAuth.ok, true, "healthy OpenAI & Gemini peers still finish");
+  const antAuth = outAuth.results.find(r => r.provider === "anthropic");
+  assert.equal(antAuth.ok, false);
+  assert.equal(antAuth.payer, "subscription");
+  assert.equal(antAuth.errorCode, "sub_auth_not_subscription");
+  assert.match(antAuth.error, /^anthropic subscription fallback unavailable \(requires 'claude' CLI with active subscription login; repair install\/auth or pass '--no-sub-fallback'\)$/);
+  const antAuthRow = fAuth.ledger.find(e => e.provider === "anthropic");
+  assert.equal(antAuthRow.ok, false);
+  assert.equal(antAuthRow.errorCode, "sub_auth_not_subscription");
+  assert.equal(antAuthRow.costUsd, 0);
+
+  // Single-provider unavailable seat returns ok: false (exit 1).
+  const outSingleFail = await fAuth.run({ providers: ["anthropic"] });
+  assert.equal(outSingleFail.ok, false);
+  assert.match(outSingleFail.results[0].error, /anthropic subscription fallback unavailable/);
+
+  // 19b. --seat-model override + real OS subprocess with dirty API keys in parent env.
+  const binDir = join(fAuth.root, "fakebin");
+  mkdirSync(binDir, { recursive: true });
+  const spawnLog = join(fAuth.root, "rt-sub-env.jsonl");
+  const fakeClaude = join(binDir, "claude");
+  writeFileSync(fakeClaude, `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const leaked = Object.keys(process.env).filter(k => /_API_KEY/i.test(k) || k === "OP_SERVICE_ACCOUNT_TOKEN");
+if (args[0] === "auth" && args[1] === "status") {
+  fs.appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ kind: "auth", leaked, args }) + "\\n");
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" }));
+  process.exit(0);
+}
+const model = args[args.indexOf("--model") + 1];
+fs.appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ kind: "gen", leaked, model }) + "\\n");
+const out = { verdict: "Real child ok", states: ["s0"], invariants: ["i0"], findings: [], skipped: "nothing" };
+process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, model, result: JSON.stringify(out), usage: { input_tokens: 40, output_tokens: 15 } }));
+`);
+  chmodSync(fakeClaude, 0o755);
+
+  const fReal = createAuditFixture(t, {
+    closures: { anthropic: { reason: "quota", until: "2027-01-01T00:00:00Z" } },
+    env: {
+      PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`,
+      HOME: fAuth.root,
+      ANTHROPIC_API_KEY: "sk-ant-secret-must-not-leak",
+      OPENAI_API_KEY: "sk-proj-secret-must-not-leak",
+    },
+  });
+  delete fReal.deps.subFallbackFn;
+  const outReal = await fReal.run({
+    providers: ["anthropic"],
+    seatModels: { anthropic: "claude-opus-5-5" },
+  });
+  assert.equal(outReal.ok, true);
+  assert.equal(outReal.seatRoster, "override");
+  assert.equal(outReal.results[0].model, "claude-opus-5-5");
+  assert.equal(outReal.results[0].payer, "subscription");
+  assert.equal(outReal.results[0].subAuth, "claude.ai:max");
+  assert.equal(outReal.results[0].costUsd, 0);
+  const realRow = fReal.ledger.find(e => e.provider === "anthropic");
+  assert.equal(realRow.model, "claude-opus-5-5");
+  assert.equal(realRow.seatSource, "override");
+  const records = readLines(spawnLog);
+  assert.equal(records.length, 2);
+  assert.deepEqual(records[0].leaked, []);
+  assert.deepEqual(records[1].leaked, []);
+  assert.equal(records[1].model, "claude-opus-5-5");
 });

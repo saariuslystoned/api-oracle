@@ -109,7 +109,7 @@ function roundtableHarness(mode) {
   const calls = [];
   let closeCalls = 0;
   const out = runRoundtable({
-    repo: root, ghRepo: "example-org/api-oracle", files: ["src/a.mjs"], providers: ["gemini"], cfg,
+    repo: root, ghRepo: "example-org/api-oracle", files: ["src/a.mjs"], providers: ["gemini"], subFallback: false, cfg,
     deps: {
       now: new Date("2026-12-14T12:00:00Z"),
       readLedger: () => ledger,
