@@ -434,7 +434,8 @@ export async function main(argv) {
       const budgetNote = r.status === "budget_exhausted" && r.budget?.nextWaveWorstCaseUsd
         ? `\n  budget: next wave needs $${r.budget.nextWaveWorstCaseUsd.toFixed(2)} (min --max-usd $${r.budget.requiredResumeMaxUsd.toFixed(2)}, projected worst case $${r.budget.worstCaseUsd.toFixed(2)}, recommended >= $${r.budget.recommendedMaxUsd.toFixed(2)})`
         : "";
-      console.log(`roundtable converge ${r.runId} · seats ${r.seatRoster} ${r.seats.map(s => `${s.provider}=${s.model}`).join(" ")} · ${r.status}: ${r.stopReason} · $${r.actualSpentUsd.toFixed(4)} actual, $${r.uncertainSpentUsd.toFixed(4)} uncertain${budgetNote}\n  ${r.dir}/decision.md`);
+      const revNote = r.reviewers ? ` · reviewers ${r.reviewers.completed}/${r.reviewers.requested} (failed ${r.reviewers.failed}) [${r.reviewers.status}]` : "";
+      console.log(`roundtable converge ${r.runId} · seats ${r.seatRoster} ${r.seats.map(s => `${s.provider}=${s.model}`).join(" ")}${revNote} · ${r.status}: ${r.stopReason} · $${r.actualSpentUsd.toFixed(4)} actual, $${r.uncertainSpentUsd.toFixed(4)} uncertain${budgetNote}\n  ${r.dir}/decision.md`);
     }
     return r.dryRun || ["consensus", "majority"].includes(r.status) ? 0 : 1;
   }
@@ -701,7 +702,8 @@ export async function main(argv) {
       const subNote = r.subFallbackSeats?.length
         ? ` · sub ${r.subFallbackSeats.map((s) => `${s.provider}=${s.transport}`).join(", ")}`
         : "";
-      console.log(`${r.ok ? "✓" : "✗"} roundtable ${r.runId} $${r.synthesis.totalCostUsd.toFixed(4)} ${r.synthesis.verdict}${subNote}\n  ${r.brief.dir}/brief.md`);
+      const revNote = r.reviewers ? ` · reviewers ${r.reviewers.completed}/${r.reviewers.requested} (failed ${r.reviewers.failed}) [${r.reviewers.status}]` : "";
+      console.log(`${r.ok ? "✓" : "✗"} roundtable ${r.runId} $${r.synthesis.totalCostUsd.toFixed(4)}${revNote} ${r.synthesis.verdict}${subNote}\n  ${r.brief.dir}/brief.md`);
       return r.ok ? 0 : 1;
     }
     case "distill": {

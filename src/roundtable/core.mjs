@@ -10,6 +10,9 @@ import { costFromIterations } from "../ledger.mjs";
 
 export const ROUNDTABLE_PROVIDERS = ["openai", "anthropic", "gemini"];
 export const WORKER_SETTLEMENT_GRACE_MS = 5_000;
+export const DEFAULT_GEMINI_THINKING_LEVEL = "medium";
+export const DEFAULT_ROUNDTABLE_MAX_RETRIES = 1;
+export const MAX_ROUNDTABLE_RETRIES = 1;
 
 const ENV_VAR_NAME = "[A-Z][A-Z0-9_]{1,63}";
 const ASSIGN_OP = String.raw`(?:\?\?=|\|\|=|&&=|[+?&|:-]?=(?!=))`;
@@ -266,7 +269,11 @@ export function seatSummary(seats = []) {
 
 function baseRoundtableProfile(cfg, provider) {
   const p = cfg.providers?.[provider];
-  return { model: p?.model, ...p?.urgentBurn, ...cfg.roundtable?.profiles?.[provider] };
+  const profile = { model: p?.model, ...p?.urgentBurn, ...cfg.roundtable?.profiles?.[provider] };
+  if (provider === "gemini" && !cfg.roundtable?.profiles?.gemini?.thinkingLevel) {
+    profile.thinkingLevel = DEFAULT_GEMINI_THINKING_LEVEL;
+  }
+  return profile;
 }
 
 export function roundtableProfile(cfg, provider, model = null) {
@@ -283,6 +290,44 @@ export function resolveRoundtableTimeoutMs({ rcfg = {}, provider = null, profile
     ?? pick(rcfg?.timeoutMs)
     ?? 300_000
   );
+}
+
+export function resolveRoundtableMaxRetries({ rcfg = {}, provider = null, profile = null, maxRetries = null } = {}) {
+  const pick = (v) => (Number.isSafeInteger(v) && v >= 0 ? Math.min(v, MAX_ROUNDTABLE_RETRIES) : null);
+  return (
+    pick(maxRetries)
+    ?? pick(profile?.maxRetries)
+    ?? pick(provider ? rcfg?.providerMaxRetries?.[provider] : null)
+    ?? pick(rcfg?.maxRetries)
+    ?? DEFAULT_ROUNDTABLE_MAX_RETRIES
+  );
+}
+
+export function summarizeRoundtableReviewers({ requested = null, results = [], skippedProviders = [] } = {}) {
+  const requestedCount = Array.isArray(requested)
+    ? requested.length
+    : (Number.isSafeInteger(requested) && requested >= 0 ? requested : results.length + skippedProviders.length);
+  const completedCount = results.filter((r) => r?.ok).length;
+  const failedCount = Math.max(0, requestedCount - completedCount);
+  const quorum = requestedCount >= 2
+    ? Math.min(requestedCount, Math.max(2, Math.floor(requestedCount / 2) + 1))
+    : requestedCount;
+  const status = completedCount === 0
+    ? "failed"
+    : completedCount < quorum
+      ? "degraded"
+      : completedCount < requestedCount
+        ? "partial"
+        : "complete";
+  const degraded = completedCount < quorum;
+  return {
+    requested: requestedCount,
+    completed: completedCount,
+    failed: failedCount,
+    quorum,
+    status,
+    degraded,
+  };
 }
 
 export function roundtableCost(pcfg, profile, usage) {

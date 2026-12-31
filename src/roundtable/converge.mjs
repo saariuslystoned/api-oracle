@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ensureStateDirs, loadConfig } from "../config.mjs";
-import { collectFreshRemoteFiles, resolveTargetRepo, ROUNDTABLE_PROVIDERS as providers, screen } from "./core.mjs";
+import {
+  collectFreshRemoteFiles, resolveTargetRepo, ROUNDTABLE_PROVIDERS as providers, screen,
+  summarizeRoundtableReviewers,
+} from "./core.mjs";
 import { hash, withRun } from "./converge-state.mjs";
 import {
   budgetPlan, dispatch, Halt, isCompatiblePanel, jobTokensFit, MAX_FACTS, MAX_POSITION, MAX_REGISTER,
@@ -488,6 +491,40 @@ function collectSubFallbackSeats(state) {
   return [...byProvider.values()];
 }
 
+function convergeReviewers(state, evidence, result, status) {
+  const requested = evidence.panel.length;
+  let completed = 0;
+  if (result.ballots.length > 0 && ["consensus", "majority", "deadlock"].includes(status)) {
+    completed = result.ballots.length;
+  } else {
+    const phase = state.checkpoint.phase;
+    if (phase === "R1_BLIND" || phase === "R2_CRITIQUE" || /^R\d+_RATIFY$/.test(phase ?? "")) {
+      const completedProviders = new Set();
+      for (const member of evidence.panel) {
+        for (const attempt of state.attempts.values()) {
+          if (
+            attempt.intent.provider === member.provider
+            && attempt.intent.slot.split(":")[0] === phase
+            && attempt.response?.entry.ok
+            && !attempt.response.entry.outputIssue
+            && attempt.response.output !== null
+          ) {
+            completedProviders.add(member.provider);
+            break;
+          }
+        }
+      }
+      completed = completedProviders.size;
+    } else if ((phase === "SYNTH" || /^PATCH_R\d+$/.test(phase ?? "")) && ["incomplete", "budget_exhausted"].includes(status)) {
+      completed = 0;
+    }
+  }
+  return summarizeRoundtableReviewers({
+    requested,
+    results: Array.from({ length: completed }, () => ({ ok: true })),
+  });
+}
+
 function markdown(result) {
   const { candidate, ballots, dissents, status, stopReason } = result;
   const approved = ballots.filter(v => v.verdict === "APPROVE").length;
@@ -501,8 +538,12 @@ function markdown(result) {
   }[status];
   const decisions = candidate?.decisions ?? [];
   const summary = `${overview} ${decisions.map(d => d.text).join(" ")}`.trim().split(/\s+/);
+  const reviewersLine = result.reviewers
+    ? `Reviewers: requested=${result.reviewers.requested}, completed=${result.reviewers.completed}, failed=${result.reviewers.failed} (${result.reviewers.status}${result.reviewers.degraded ? " — not converged" : ""})`
+    : null;
   const lines = ["# Executive summary", "", summary.slice(0, 197).join(" ") + (summary.length > 197 ? "…" : ""),
     "", "## Decision Register", "", `${status} — ${stopReason} (${voteSummary})`, "",
+    ...(reviewersLine ? [reviewersLine, ""] : []),
     ...(result.seats ? [`Seats (${result.seatRoster}): ${result.seats.map(s => `${s.provider}=${s.model}${s.source === "override" ? "*" : ""}`).join(", ")}`, ""] : []),
     ...(result.subFallbackSeats?.length ? [
       `Subscription fallback ($0 API): ${result.subFallbackSeats.map(s => `${s.provider}=${s.model} via ${s.transport} (${s.attempts}x)`).join(", ")}`,
@@ -563,8 +604,10 @@ export async function runConverge(options) {
     }
     const finishedAt = state.now();
     const subFallbackSeats = collectSubFallbackSeats(state);
+    const reviewers = convergeReviewers(state, evidence, result, stop.status);
     Object.assign(result, state.spend(), {
       status: stop.status, stopReason: stop.message, maxUsd: state.checkpoint.maxUsd,
+      reviewers, degraded: reviewers.degraded,
       budget: { ...plan, ...(stop.details ?? {}) },
       timings: { startedAt, finishedAt, elapsedMs: finishedAt - startedAt },
       ...(subFallbackSeats.length ? { subFallbackSeats } : {}),

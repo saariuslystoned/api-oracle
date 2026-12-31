@@ -46,6 +46,7 @@ const SAFE_ID_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 const CUE_SCAN_BYTES = 4 * 1024 * 1024;
 const WALK_ENTRIES_PER_SOURCE = 20_000;
 const COLLECTION_LIMIT = 200;
+export const INTERACTIVE_SOURCE_FAMILIES = ["claude", "codex-sessions", "codex-archived", "antigravity"];
 // One tagged chunk covers at most CHUNK_TURNS new user turns (16 x 240 chars
 // fits maxInputChars); a session yields at most SESSION_CHUNKS per pass.
 const CHUNK_TURNS = 16;
@@ -570,12 +571,27 @@ function safeSessionId(id) {
 
 // Only enumerate the harness layouts, never arbitrary nested JSONL files.
 // Index metadata once; no transcript is opened until after idle/tag filtering.
-function discoverSessions(source, root, groups) {
+function discoverSessions(source, root, groups, coverageEntry, sourceFamily, onDuplicateOverride) {
   if (!root) return;
+  const resolvedRoot = localPath(root);
+  if (!coverageEntry?.rootPresent) return;
+  try {
+    const st = lstatSync(resolvedRoot);
+    if (!st.isDirectory() || realpathSync(resolvedRoot) !== resolvedRoot) {
+      coverageEntry.unusableRoot = true;
+      return;
+    }
+  } catch {
+    coverageEntry.unusableRoot = true;
+    return;
+  }
   let remaining = WALK_ENTRIES_PER_SOURCE;
   function entries(path) {
     const result = [];
-    if (!remaining) return result;
+    if (!remaining) {
+      coverageEntry.walkLimitHit = true;
+      return result;
+    }
     let dir;
     try {
       if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) return result;
@@ -586,7 +602,10 @@ function discoverSessions(source, root, groups) {
         remaining--;
         if (!entry.name.startsWith(".") && !entry.isSymbolicLink()) result.push(entry);
       }
-    } catch { /* missing, unreadable or concurrently removed directory */ }
+      if (remaining === 0 && dir.readSync()) coverageEntry.walkLimitHit = true;
+    } catch {
+      if (path === resolvedRoot) coverageEntry.unusableRoot = true;
+    }
     finally { dir?.closeSync(); }
     return result.sort((a, b) => b.name.localeCompare(a.name));
   }
@@ -597,8 +616,16 @@ function discoverSessions(source, root, groups) {
     try { stat = lstatSync(path); } catch { return; }
     if (!stat.isFile() || stat.size === 0 || stat.nlink !== 1) return;
     const key = `${source}:${sessionId}`;
-    const group = groups.get(key) ?? { source, sessionId, cwd: "", turnCount: 0, lastAtMs: -Infinity };
-    if (group.file && group.file.stat.mtimeMs >= stat.mtimeMs) return;
+    const existing = groups.get(key);
+    if (existing?.file) {
+      if (existing.file.stat.mtimeMs >= stat.mtimeMs) {
+        onDuplicateOverride(sourceFamily);
+        return;
+      }
+      onDuplicateOverride(existing.sourceFamily);
+    }
+    const group = existing ?? { source, sourceFamily, sessionId, cwd: "", turnCount: 0, lastAtMs: -Infinity };
+    group.sourceFamily = sourceFamily;
     group.file = { path, stat };
     group.lastAtMs = Math.max(group.lastAtMs, stat.mtimeMs);
     groups.set(key, group);
@@ -618,11 +645,15 @@ function discoverSessions(source, root, groups) {
         add(name, join(logs, "transcript.jsonl"));
       } else if (entry.isDirectory()) {
         const project = source === "claude" && depth === 0;
+        const claudeNested = source === "claude" && depth >= 1;
         const date = source === "codex" && CODEX_DATE[depth]?.test(name);
-        if (project || date) walk(child, depth + 1);
+        if (project || claudeNested || date) walk(child, depth + 1);
       } else if (entry.isFile() && name.endsWith(".jsonl")) {
         const stem = name.slice(0, -6);
-        if (source === "claude" && depth === 1 && !PRIVATE_NAME.test(stem)) add(stem, child);
+        if (source === "claude") {
+          if (depth === 1 && !PRIVATE_NAME.test(stem)) add(stem, child);
+          else if (depth >= 2) coverageEntry.nestedExcludedFiles = (coverageEntry.nestedExcludedFiles ?? 0) + 1;
+        }
         // Codex stores dated rollouts, or plain JSONL under a flat session root.
         if (source === "codex" && (depth === 0 || depth === 3) && !PRIVATE_NAME.test(stem)) {
           const id = ROLLOUT_UUID.exec(stem)?.[1] ?? stem.replace(/^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?/, "");
@@ -631,7 +662,7 @@ function discoverSessions(source, root, groups) {
       }
     }
   }
-  walk(localPath(root), 0);
+  walk(resolvedRoot, 0);
 }
 
 // One transcript line: its user-turn text (if any), error flag and native time.
@@ -676,7 +707,10 @@ function scanLines(source, file, from, io, onCue) {
       if (opened.dev !== st.dev || opened.ino !== st.ino || opened.size !== st.size || opened.mtimeMs !== st.mtimeMs) return null;
       let pos = from, end = from, carry = Buffer.alloc(0);
       while (pos < st.size) {
-        if (io.bytesLeft <= 0) return null;
+        if (io.bytesLeft <= 0) {
+          io.exhausted = true;
+          return null;
+        }
         const block = Buffer.alloc(Math.min(CUE_SCAN_BYTES, st.size - pos));
         const n = readSync(fd, block, 0, block.length, pos);
         if (n <= 0) return null;
@@ -869,6 +903,7 @@ function collectInteractiveThreads({
   antigravityDir,
   claudeDir,
   codexDir,
+  codexArchivedDir,
   alreadyTagged = new Set(),
   legacyAt = new Map(),
   watermarks = {},
@@ -891,6 +926,7 @@ function collectInteractiveThreads({
     const key = `${source}:${sessionId || cwd}`;
     const cur = groups.get(key) ?? {
       source,
+      sourceFamily: source === "codex" ? "codex-sessions" : source,
       sessionId,
       cwd,
       lastAt: row.at,
@@ -909,14 +945,50 @@ function collectInteractiveThreads({
   // A custom Stop store or ANY explicit root (including null) opts out of
   // all implicit HOME roots. Tests can only scan directories they supply.
   if (stopsFile === STOPS_FILE && !process.env.NODE_TEST_CONTEXT &&
-      [antigravityDir, claudeDir, codexDir].every((dir) => dir === undefined)) {
+      [antigravityDir, claudeDir, codexDir, codexArchivedDir].every((dir) => dir === undefined)) {
     antigravityDir = join(homedir(), ".gemini", "antigravity", "brain");
     claudeDir = join(homedir(), ".claude", "projects");
     codexDir = join(homedir(), ".codex", "sessions");
+    codexArchivedDir = join(homedir(), ".codex", "archived_sessions");
   }
-  discoverSessions("antigravity", antigravityDir, groups);
-  discoverSessions("claude", claudeDir, groups);
-  discoverSessions("codex", codexDir, groups);
+
+  const rootsByFamily = {
+    claude: claudeDir,
+    "codex-sessions": codexDir,
+    "codex-archived": codexArchivedDir,
+    antigravity: antigravityDir,
+  };
+  const coverage = Object.fromEntries(INTERACTIVE_SOURCE_FAMILIES.map((family) => {
+    const root = rootsByFamily[family];
+    return [family, {
+      rootPresent: Boolean(root && existsSync(localPath(root))),
+      discovered: 0,
+      eligible: 0,
+      ingested: 0,
+      excluded: 0,
+      excludedReasons: {},
+      ...(family === "claude" ? { nestedExcludedFiles: 0 } : {}),
+      truncated: false,
+      complete: false,
+      unusableRoot: false,
+      walkLimitHit: false,
+    }];
+  }));
+  const recordExclusion = (family, reason) => {
+    const entry = coverage[family];
+    entry.excluded += 1;
+    entry.excludedReasons[reason] = (entry.excludedReasons[reason] ?? 0) + 1;
+    if (reason === "collection_or_io_cap") entry.truncated = true;
+  };
+  const onDuplicateOverride = (family) => {
+    coverage[family].discovered += 1;
+    recordExclusion(family, "duplicate_session");
+  };
+
+  discoverSessions("antigravity", antigravityDir, groups, coverage.antigravity, "antigravity", onDuplicateOverride);
+  discoverSessions("claude", claudeDir, groups, coverage.claude, "claude", onDuplicateOverride);
+  discoverSessions("codex", codexDir, groups, coverage["codex-sessions"], "codex-sessions", onDuplicateOverride);
+  discoverSessions("codex", codexArchivedDir, groups, coverage["codex-archived"], "codex-archived", onDuplicateOverride);
 
   const cutoff = now.getTime() - Math.max(0, Number(idleMinutes) || 0) * 60_000;
   const pending = [];
@@ -924,7 +996,12 @@ function collectInteractiveThreads({
   let skippedAlreadyTagged = 0;
   let cursorConflicts = 0;
   for (const g of groups.values()) {
-    if (!includeActive && g.lastAtMs > cutoff) continue;
+    const family = g.sourceFamily ?? (g.source === "codex" ? "codex-sessions" : g.source);
+    coverage[family].discovered += 1;
+    if (!includeActive && g.lastAtMs > cutoff) {
+      recordExclusion(family, "active_within_idle");
+      continue;
+    }
     // Keep legacy Stop hashes recognizable, including key-only tagged stores.
     const legacyId = g.turnCount ? legacyStopId(g) : null;
     const id = g.sessionId ? interactiveId(g.source, g.sessionId) : legacyId;
@@ -937,22 +1014,29 @@ function collectInteractiveThreads({
     if (cursor && g.file.stat.size < cursor.offset) {
       // The transcript shrank below its watermark: not the file that was tagged.
       cursorConflicts++;
+      recordExclusion(family, "cursor_conflict");
       continue;
     }
     // An undated legacy session is scanned once so its seed can be stored.
     if (cursor ? g.file.stat.size === cursor.offset : legacy && !(g.file && (seedAfterMs === Infinity || g.file.stat.mtimeMs > seedAfterMs))) {
       skippedAlreadyTagged++;
+      recordExclusion(family, "already_tagged");
       continue;
     }
-    pending.push({ ...g, id, legacy, cursor, seedAfterMs, completedAt: new Date(g.lastAtMs).toISOString() });
+    pending.push({ ...g, sourceFamily: family, id, legacy, cursor, seedAfterMs, completedAt: new Date(g.lastAtMs).toISOString() });
   }
 
   const out = [];
+  const emittedSessions = [];
   // Malformed/tool-only files don't consume a collection slot. Bound total
   // transcript I/O separately, even if no candidates have usable user turns.
-  const io = { bytesLeft: COLLECTION_LIMIT * CUE_SCAN_BYTES };
+  const io = { bytesLeft: COLLECTION_LIMIT * CUE_SCAN_BYTES, exhausted: false };
   for (const g of pending.sort(newestFirst)) {
-    if (out.length >= COLLECTION_LIMIT || io.bytesLeft <= 0) break;
+    const family = g.sourceFamily;
+    if (out.length >= COLLECTION_LIMIT || io.bytesLeft <= 0) {
+      recordExclusion(family, "collection_or_io_cap");
+      continue;
+    }
     let meta = null;
     const sessionMeta = () => {
       if (meta) return meta;
@@ -980,20 +1064,32 @@ function collectInteractiveThreads({
         maxInputChars,
       });
     };
+    io.exhausted = false;
     const scan = g.file ? sessionChunks(g, io, { summaryFor, maxInputChars }) : { chunks: [] };
-    if (!scan) continue;
+    if (!scan) {
+      recordExclusion(family, io.exhausted ? "collection_or_io_cap" : "unreadable_or_changed");
+      continue;
+    }
     if (scan.seed) seededWatermarks[`${g.source}:${g.sessionId}`] = scan.seed;
     if (!scan.chunks.length) {
-      if (scan.oversized) continue;
+      if (scan.oversized) {
+        recordExclusion(family, "oversized");
+        continue;
+      }
       if (g.cursor || g.legacy) {
         skippedAlreadyTagged++;
+        recordExclusion(family, "already_tagged");
         continue;
       }
       // Stop stub without usable transcript turns: one metadata-only record.
-      if (!g.turnCount) continue;
+      if (!g.turnCount) {
+        recordExclusion(family, "no_usable_turns");
+        continue;
+      }
       scan.chunks.push(null);
     }
     const { ghRepo, branch } = sessionMeta();
+    const threadIds = [];
     for (const c of scan.chunks) {
       const turnCount = Math.max(g.turnCount, c?.to ?? 0);
       const prompts = c?.prompts ?? [];
@@ -1004,9 +1100,11 @@ function collectInteractiveThreads({
         context: c?.context ?? "",
         prompts,
       });
+      const recId = c && (c.from || g.legacy) ? chunkId(g.source, g.sessionId, c.from) : g.id;
+      threadIds.push(recId);
       out.push({
         // The first chunk of a never-tagged session keeps the stable session ID.
-        id: c && (c.from || g.legacy) ? chunkId(g.source, g.sessionId, c.from) : g.id,
+        id: recId,
         source: g.source,
         sessionId: g.sessionId,
         repo: g.cwd || null,
@@ -1021,8 +1119,9 @@ function collectInteractiveThreads({
         summaryText: redactThreadText(summary, { maxChars: maxInputChars }),
       });
     }
+    emittedSessions.push({ family, threadIds });
   }
-  return { threads: out, skippedAlreadyTagged, seededWatermarks, cursorConflicts };
+  return { threads: out, skippedAlreadyTagged, seededWatermarks, cursorConflicts, coverage, emittedSessions };
 }
 
 export function collectThreads({
@@ -1043,6 +1142,7 @@ export function collectThreads({
   antigravityDir,
   claudeDir,
   codexDir,
+  codexArchivedDir,
 } = {}) {
   const tcfg = cfg.threads ?? {};
   const maxInputChars = Number.isInteger(tcfg.maxInputChars) && tcfg.maxInputChars > 0 ? tcfg.maxInputChars : 6000;
@@ -1085,6 +1185,7 @@ export function collectThreads({
     ...(antigravityDir !== undefined ? { antigravityDir } : {}),
     ...(claudeDir !== undefined ? { claudeDir } : {}),
     ...(codexDir !== undefined ? { codexDir } : {}),
+    ...(codexArchivedDir !== undefined ? { codexArchivedDir } : {}),
   });
 
   const byId = new Map(), sourceConflicts = new Set();
@@ -1110,6 +1211,7 @@ export function collectThreads({
   const untagged = [];
   let skippedAlreadyTagged = interactive.skippedAlreadyTagged;
   let skippedRefused = 0;
+  const refusedIds = new Set();
   const countsBySource = {};
   for (const t of byId.values()) {
     if (!retag && alreadyTagged.has(t.id)) {
@@ -1118,12 +1220,51 @@ export function collectThreads({
     }
     if (!retag && taggedObj.refusals[t.id]) {
       skippedRefused++;
+      refusedIds.add(t.id);
       continue;
     }
     countsBySource[t.source] = (countsBySource[t.source] ?? 0) + 1;
     untagged.push(t);
   }
   untagged.sort(newestFirst);
+
+  const limited = untagged.slice(0, COLLECTION_LIMIT);
+  const limitedIds = new Set(limited.map((t) => t.id));
+  const untaggedIds = new Set(untagged.map((t) => t.id));
+  const sourceCoverage = interactive.coverage;
+  for (const { family, threadIds } of interactive.emittedSessions) {
+    const entry = sourceCoverage[family];
+    if (threadIds.some((id) => limitedIds.has(id))) {
+      entry.ingested += 1;
+      entry.eligible += 1;
+      if (threadIds.some((id) => untaggedIds.has(id) && !limitedIds.has(id))) {
+        entry.truncated = true;
+      }
+    } else if (threadIds.some((id) => untaggedIds.has(id))) {
+      entry.excluded += 1;
+      entry.excludedReasons.collection_or_io_cap = (entry.excludedReasons.collection_or_io_cap ?? 0) + 1;
+      entry.truncated = true;
+    } else if (threadIds.some((id) => refusedIds.has(id))) {
+      entry.eligible += 1;
+      entry.excluded += 1;
+      entry.excludedReasons.refused = (entry.excludedReasons.refused ?? 0) + 1;
+    } else {
+      entry.excluded += 1;
+      entry.excludedReasons.already_tagged = (entry.excludedReasons.already_tagged ?? 0) + 1;
+    }
+  }
+  for (const family of INTERACTIVE_SOURCE_FAMILIES) {
+    const entry = sourceCoverage[family];
+    entry.truncated = Boolean(entry.truncated || entry.walkLimitHit || (entry.excludedReasons.collection_or_io_cap ?? 0) > 0);
+    entry.complete = Boolean(entry.rootPresent && !entry.unusableRoot && !entry.truncated);
+    delete entry.unusableRoot;
+    delete entry.walkLimitHit;
+  }
+  const coverageComplete = untagged.length <= COLLECTION_LIMIT
+    && INTERACTIVE_SOURCE_FAMILIES.every((f) => sourceCoverage[f]?.complete === true)
+    && (importCoverage.unqualified ?? 0) === 0
+    && (importCoverage.conflictingIds ?? 0) === 0
+    && (importCoverage.sourceConflicts ?? 0) === 0;
 
   const record = {
     at: now.toISOString(),
@@ -1134,7 +1275,9 @@ export function collectThreads({
     seededWatermarks: interactive.seededWatermarks,
     countsBySource,
     importCoverage,
-    threads: untagged.slice(0, COLLECTION_LIMIT),
+    sourceCoverage,
+    coverageComplete,
+    threads: limited,
   };
   if (save && !dryRun) writePrivateJsonAtomic(collectedFile, record);
   return record;

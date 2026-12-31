@@ -792,19 +792,23 @@ test("9. Finding 1: isolated 0700 temp cwd & repo-config-suppression flags acros
   ]);
   assert.ok(!claudeArgs.includes("--bare"), "must NOT pass --bare (disables keychain subscription OAuth)");
 
-  for (const [provider, model, piProvider] of [
-    ["openai", "gpt-6.3-astra", "openai-codex"],
-    ["gemini", "gemini-4-carbon", "google-ai-ultra"],
-  ]) {
-    const spec = subFallbackSpec(provider, model);
-    assert.deepEqual(spec.buildArgs("sys-prompt"), [
-      "--print", "--no-session", "--mode", "json",
-      "--no-tools", "--no-extensions", "--no-skills",
-      "--no-prompt-templates", "--no-themes", "--no-context-files",
-      "--provider", piProvider, "--model", model,
-      "--system-prompt", "sys-prompt",
-    ]);
-  }
+  const openaiSpec = subFallbackSpec("openai", "gpt-6.3-astra");
+  assert.deepEqual(openaiSpec.buildArgs("sys-prompt"), [
+    "--print", "--no-session", "--mode", "json",
+    "--no-tools", "--no-extensions", "--no-skills",
+    "--no-prompt-templates", "--no-themes", "--no-context-files",
+    "--provider", "openai-codex", "--model", "gpt-6.3-astra",
+    "--system-prompt", "sys-prompt",
+  ]);
+  const geminiSpec = subFallbackSpec("gemini", "gemini-4-carbon");
+  assert.deepEqual(geminiSpec.buildArgs("sys-prompt"), [
+    "--print", "--no-session", "--mode", "json",
+    "--no-tools", "--no-extensions", "--no-skills",
+    "--no-prompt-templates", "--no-themes", "--no-context-files",
+    "--provider", "google-ai-ultra", "--model", "gemini-4-carbon",
+    "--thinking", "medium",
+    "--system-prompt", "sys-prompt",
+  ]);
 
   // Real Codex subprocess proof: auth preflight + generation run inside fresh 0700 isolated temp cwd,
   // -C <isolatedCwd> matches actual process.cwd(), and temp dir is cleaned up after exit.

@@ -51,9 +51,11 @@ export class Halt extends Error {
   }
 }
 
-function profileHashFor(cfg, provider, maxTokens, slots, model = null) {
+function profileHashFor(cfg, provider, maxTokens, slots, model = null, thinkingLevel = undefined) {
   const pcfg = cfg.providers[provider];
-  return hash([roundtableProfile(cfg, provider, model), maxTokens, pcfg.apiBaseUrl, slots]);
+  const profile = roundtableProfile(cfg, provider, model);
+  if (thinkingLevel !== undefined) profile.thinkingLevel = thinkingLevel;
+  return hash([profile, maxTokens, pcfg.apiBaseUrl, slots]);
 }
 
 export function panelSlotsFor(cfg, provider, pinnedMember = null, { entries = null, now = new Date() } = {}) {
@@ -61,10 +63,15 @@ export function panelSlotsFor(cfg, provider, pinnedMember = null, { entries = nu
   if (pinnedMember && provider === "gemini") {
     const seatModel = pinnedMember.seatSource === "override" ? pinnedMember.model : null;
     const legacy = [cfg.providers[provider].keyField];
-    if (
-      pinnedMember.profileHash !== profileHashFor(cfg, provider, pinnedMember.maxTokens, configured, seatModel)
-      && pinnedMember.profileHash === profileHashFor(cfg, provider, pinnedMember.maxTokens, legacy, seatModel)
-    ) {
+    const matchesCurrent =
+      pinnedMember.profileHash === profileHashFor(cfg, provider, pinnedMember.maxTokens, configured, seatModel)
+      || (pinnedMember.thinkingLevel === "high"
+        && pinnedMember.profileHash === profileHashFor(cfg, provider, pinnedMember.maxTokens, configured, seatModel, "high"));
+    const matchesLegacy =
+      pinnedMember.profileHash === profileHashFor(cfg, provider, pinnedMember.maxTokens, legacy, seatModel)
+      || (pinnedMember.thinkingLevel === "high"
+        && pinnedMember.profileHash === profileHashFor(cfg, provider, pinnedMember.maxTokens, legacy, seatModel, "high"));
+    if (!matchesCurrent && matchesLegacy) {
       return legacy;
     }
   }
@@ -80,14 +87,27 @@ export function isCompatiblePanel(pinnedPanel, cfg, { resume = false, seatModels
     const actual = pinnedPanel[i];
     if (!actual || typeof actual !== "object") return false;
     if (hash(actual) === hash(expected)) return true;
-    // Narrow compatibility path: pre-upgrade runs pinned Gemini's profileHash
-    // with only [GEMINI_API_KEY]. Preserve every other pinned field (model,
-    // tier, prices, multiplier, timeout, maxTokens, apiBaseUrl) and keep the
-    // resumed run restricted to [GEMINI_API_KEY] via panelSlotsFor.
+    // Narrow compatibility paths for Gemini checkpoints:
+    // 1) Pre-PR-#95 runs pinned Gemini's profileHash with only [GEMINI_API_KEY].
+    // 2) Pre-D12 runs pinned Gemini with thinkingLevel: "high" (with either
+    //    current multi-key slots or legacy [GEMINI_API_KEY]).
+    // Preserve every other pinned field and keep legacy slot restrictions.
     if (expected.provider !== "gemini") return false;
     const seatModel = expected.seatSource === "override" ? expected.model : null;
-    const legacyHash = profileHashFor(cfg, "gemini", expected.maxTokens, [cfg.providers.gemini.keyField], seatModel);
-    return hash(actual) === hash({ ...expected, profileHash: legacyHash });
+    const configuredSlots = providerKeyFields(cfg, "gemini");
+    const legacySlots = [cfg.providers.gemini.keyField];
+    const candidates = [{ slots: legacySlots, thinkingLevel: expected.thinkingLevel }];
+    if (expected.thinkingLevel === "medium") {
+      candidates.push(
+        { slots: configuredSlots, thinkingLevel: "high" },
+        { slots: legacySlots, thinkingLevel: "high" },
+      );
+    }
+    return candidates.some(({ slots, thinkingLevel }) => hash(actual) === hash({
+      ...expected,
+      thinkingLevel,
+      profileHash: profileHashFor(cfg, "gemini", expected.maxTokens, slots, seatModel, thinkingLevel),
+    }));
   });
 }
 
@@ -693,13 +713,16 @@ export async function dispatch(ctx, phase, prompts, validate, opts = false) {
         if (editor) { results.push(null); continue; }
       } else if (response && !response.entry.refusal) {
         if (response.entry.subFallbackError) {
-          throw new Halt("incomplete", subFallbackFailedMessage(job.provider, phase, response.entry));
+          if (!subFallbackEnabled(ctx) || response.entry.errorCode === "model_mismatch" || nonQuotaAttempts >= 2) {
+            throw new Halt("incomplete", subFallbackFailedMessage(job.provider, phase, response.entry));
+          }
+        } else {
+          throw new Halt("incomplete", `${job.provider} refused ${phase}`);
         }
-        throw new Halt("incomplete", `${job.provider} refused ${phase}`);
       }
       const slots = panelSlotsFor(ctx.cfg, job.provider, job.member, { entries: state.ledgerRows(), now: new Date(state.now()) });
       const exhausted = new Set(history.filter(a => a.response?.entry.refusal).map(a => a.intent.keySlot));
-      let useSubFallback = false;
+      let useSubFallback = Boolean(response?.entry.subFallbackError);
       if (response?.entry.refusal) {
         if (slots.every(f => exhausted.has(f))) {
           closeProviderForQuota(ctx, job.provider);

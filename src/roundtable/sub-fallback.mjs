@@ -73,6 +73,8 @@ export const SUB_FALLBACK_REFUSAL_REASONS = Object.freeze([
   "PROHIBITED_CONTENT",
   "RECITATION",
 ]);
+export const PI_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const DEFAULT_GEMINI_SUB_THINKING = "medium";
 
 export function isSubFallbackRefusal(res) {
   return Boolean(res?.refusal || SUB_FALLBACK_REFUSAL_REASONS.includes(res?.meta?.stopReason));
@@ -529,13 +531,20 @@ export function subFallbackSpec(provider, model, cfg = null) {
       transport: "sub-fallback:pi-google-ai-ultra",
       bin: piBin,
       authArgs: ["auth", "check", "--provider", "google-ai-ultra", "--json"],
-      buildArgs: (systemPrompt) => [
-        "--print", "--no-session", "--mode", "json",
-        "--no-tools", "--no-extensions", "--no-skills",
-        "--no-prompt-templates", "--no-themes", "--no-context-files",
-        "--provider", "google-ai-ultra", "--model", id,
-        "--system-prompt", systemPrompt,
-      ],
+      buildArgs: (systemPrompt, _cwd = null, payload = null) => {
+        const rawThinking = typeof payload?.thinkingLevel === "string"
+          ? payload.thinkingLevel.trim().toLowerCase()
+          : "";
+        const thinkingLevel = PI_THINKING_LEVELS.has(rawThinking) ? rawThinking : DEFAULT_GEMINI_SUB_THINKING;
+        return [
+          "--print", "--no-session", "--mode", "json",
+          "--no-tools", "--no-extensions", "--no-skills",
+          "--no-prompt-templates", "--no-themes", "--no-context-files",
+          "--provider", "google-ai-ultra", "--model", id,
+          "--thinking", thinkingLevel,
+          "--system-prompt", systemPrompt,
+        ];
+      },
       stdinFor: (_systemPrompt, userPrompt) => userPrompt,
       parseOutput: (stdout) => parsePiJsonlOutput(stdout, id),
     };
@@ -777,7 +786,7 @@ export async function callSubFallbackChild(spec, payload, {
   let workerPayloadJson;
   try {
     const { systemPrompt, userPrompt } = buildSubFallbackPrompts(payload);
-    const args = spec.buildArgs(systemPrompt, isolatedCwd);
+    const args = spec.buildArgs(systemPrompt, isolatedCwd, payload);
     workerPayloadJson = JSON.stringify({
       bin: spec.bin,
       args,
