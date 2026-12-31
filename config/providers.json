@@ -356,7 +356,7 @@
     "profiles": {
       "openai": { "model": "gpt-6.3-astra", "reasoning": "high", "serviceTier": "fast" },
       "anthropic": { "model": "claude-fable-5-2", "effort": "high", "speed": "fast" },
-      "gemini": { "model": "gemini-4-carbon", "thinkingLevel": "high" }
+      "gemini": { "model": "gemini-4-carbon", "thinkingLevel": "medium" }
     },
     "seatOverrideAllowlist": {
       "openai": ["gpt-6.2-sol"],
@@ -384,7 +384,8 @@
     "timeoutMs": 300000,
     "providerTimeoutMs": {
       "gemini": 600000
-    }
+    },
+    "maxRetries": 1
   },
   "distill": {
     "profiles": {

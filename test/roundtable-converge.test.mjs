@@ -971,7 +971,8 @@ test("locks reject live owners, reclaim empty/dead/reused PIDs, and concurrent r
   const exits = children.map(c => once(c, "close"));
   const outcomes = await Promise.all(children.map(async c => String((await once(c.stdout, "data"))[0]).trim()));
   assert.deepEqual(outcomes.sort(), ["lost", "won"]);
-  for (const child of children) if (child.exitCode === null && child.pid === json(file).pid) child.stdin.end("release");
+  const owner = json(file).pid;
+  for (const child of children) if (child.exitCode === null && child.pid === owner) { child.stdin.end("release"); break; }
   await Promise.all(exits);
   assert.ok(!readdirSync(dir).some(n => n.endsWith(".tmp") || n.includes(".reclaimed.") || n === "run.lock"));
 });

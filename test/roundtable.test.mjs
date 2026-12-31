@@ -66,7 +66,7 @@ test("runRoundtable runs all 3 frontier profiles concurrently, prices multiplier
   try {
     const ledger = [];
     const briefs = [];
-    const cfg = loadConfig();
+    const cfg = loadConfig({ env: { ORACLE_IGNORE_USER_CONFIG: "1" } });
     const calls = [];
 
     const out = await runRoundtable({
@@ -178,8 +178,8 @@ test("runRoundtable runs all 3 frontier profiles concurrently, prices multiplier
     assert.equal(ant.payload.model, "claude-fable-5-2");
     assert.equal(ant.payload.speed, "fast");
     assert.equal(gem.payload.model, "gemini-4-carbon");
-    assert.equal(gem.payload.thinkingLevel, "high");
-    assert.deepEqual(cfg.roundtable.profiles.gemini, { model: "gemini-4-carbon", thinkingLevel: "high" });
+    assert.equal(gem.payload.thinkingLevel, "medium");
+    assert.deepEqual(cfg.roundtable.profiles.gemini, { model: "gemini-4-carbon", thinkingLevel: "medium" });
     assert.deepEqual(cfg.providers.gemini.prices["gemini-4-carbon"], { input: 4, cachedInput: 0.2, output: 20, perSearch: 0.014 });
     assert.ok(oai.payload.user.includes("#132: fix(authorize-net): guard lookup/payPage"));
 
@@ -213,7 +213,7 @@ test("runRoundtable runs all 3 frontier profiles concurrently, prices multiplier
 test("runRoundtable honors closures, Gemini monthly cap + reserve, closes quota-refused providers without aborting healthy peers, and supports dryRun + 0076173 state", async () => {
   const root = mkdtempSync(join(tmpdir(), "oracle-roundtable-cap-"));
   try {
-    const cfg = loadConfig();
+    const cfg = loadConfig({ env: { ORACLE_IGNORE_USER_CONFIG: "1" } });
     const closedList = [];
     const ledger = [];
     const now = new Date("2026-11-25T12:00:00Z");
@@ -259,7 +259,7 @@ test("runRoundtable honors closures, Gemini monthly cap + reserve, closes quota-
 test("roundtable deduplicates repeated providers and never merges unrelated nearby findings or same-provider findings (including on adjudicator failure)", async () => {
   const root = mkdtempSync(join(tmpdir(), "oracle-roundtable-dedupe-"));
   try {
-    const cfg = loadConfig();
+    const cfg = loadConfig({ env: { ORACLE_IGNORE_USER_CONFIG: "1" } });
     const ledger = [];
     const dispatches = [];
     const keyLookups = [];
@@ -377,7 +377,7 @@ test("roundtable deduplicates repeated providers and never merges unrelated near
 test("roundtable rechecks fresh providerOpen before adjudication when audit spend crosses Gemini cap or a peer closes mid-audit", async () => {
   const root = mkdtempSync(join(tmpdir(), "oracle-roundtable-adj-admit-"));
   try {
-    const cfg = loadConfig();
+    const cfg = loadConfig({ env: { ORACLE_IGNORE_USER_CONFIG: "1" } });
     const now = new Date("2026-11-25T12:00:00Z");
     const dispatches = [];
     // Gemini starts at $494.90 (< $495 cap-after-reserve), so initial admission passes.
@@ -984,7 +984,7 @@ test("roundtable emits pre-flight input token warning and per-file breakdown abo
 test("roundtable closes Anthropic on HTTP 400 API usage limit without aborting peers, and does not close on ordinary HTTP 400 validation errors", async () => {
   const root = mkdtempSync(join(tmpdir(), "oracle-roundtable-anth400-"));
   try {
-    const cfg = loadConfig();
+    const cfg = loadConfig({ env: { ORACLE_IGNORE_USER_CONFIG: "1" } });
     const closed = [];
     const ledger = [];
     const okFinding = {

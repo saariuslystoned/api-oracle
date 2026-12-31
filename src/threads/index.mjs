@@ -33,6 +33,8 @@ export function threadsStatus({
     byProvider,
     lastCollectedAt: collected.at ?? null,
     importCoverage: collected.importCoverage ?? { unqualified: null, conflictingIds: null },
+    sourceCoverage: collected.sourceCoverage ?? null,
+    coverageComplete: collected.coverageComplete ?? null,
     untaggedPending: collected.untaggedCount ?? 0,
     stopsFile,
     taggedFile,
@@ -50,6 +52,28 @@ export async function threadsMain(sub = "status", o = {}, one = (x, k) => x[k], 
       if (asJson) out(JSON.stringify(s, null, 2));
       else {
         out(`threads tagged: ${s.taggedCount} (${s.worthMiningCount} worth mining) · untagged pending: ${s.untaggedPending}${s.lastCollectedAt ? ` (collected ${s.lastCollectedAt})` : ""}`);
+        if (s.lastCollectedAt === null && s.taggedCount === 0) {
+          out("  note: no collection has been recorded in this STATE_DIR yet (uninitialized store); run oracle threads collect");
+        }
+        if (s.coverageComplete === false) {
+          const incomplete = Object.entries(s.sourceCoverage ?? {})
+            .filter(([, info]) => !info?.complete)
+            .map(([family, info]) => {
+              const flags = [];
+              if (info?.rootPresent === false) flags.push("missing root");
+              if (info?.truncated) flags.push("truncated");
+              return flags.length ? `${family} (${flags.join(", ")})` : family;
+            });
+          const importIssues = [];
+          if ((s.importCoverage?.unqualified ?? 0) > 0) importIssues.push(`unqualified=${s.importCoverage.unqualified}`);
+          if ((s.importCoverage?.conflictingIds ?? 0) > 0) importIssues.push(`conflictingIds=${s.importCoverage.conflictingIds}`);
+          if ((s.importCoverage?.sourceConflicts ?? 0) > 0) importIssues.push(`sourceConflicts=${s.importCoverage.sourceConflicts}`);
+          const details = [
+            ...(incomplete.length ? [`incomplete sources: ${incomplete.join(", ")}`] : []),
+            ...(importIssues.length ? [`import issues: ${importIssues.join(", ")}`] : []),
+          ];
+          out(`  coverage incomplete: ${details.join("; ") || "unknown"}`);
+        }
         if (Object.keys(s.byOutcome).length) out(`  outcomes: ${Object.entries(s.byOutcome).map(([k, v]) => `${k}=${v}`).join(", ")}`);
         if (Object.keys(s.byProvider).length) out(`  providers: ${Object.entries(s.byProvider).map(([k, v]) => `${k}=${v}`).join(", ")}`);
       }

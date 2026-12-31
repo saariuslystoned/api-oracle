@@ -944,7 +944,8 @@ test("P2-2: roundtable backup worker rejection settles non-quota without closure
         newId: () => "rt-worker", now: new Date("2026-11-10T12:00:00Z"),
       },
     });
-    assert.deepEqual(calls, ["primary-secret", "backup-secret"]);
+    // Primary hits quota refusal (rotates to backup); backup worker timeout retries once (D12 maxRetries: 1) without closing provider.
+    assert.deepEqual(calls, ["primary-secret", "backup-secret", "backup-secret"]);
     assert.equal(closeCalls, 0, "backup worker failure must not close");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
